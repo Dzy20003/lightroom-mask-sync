@@ -223,20 +223,23 @@ function M.writeHints(catalog, ref, photos)
   local refGroups = ref:getDevelopSettings().MaskGroupBasedCorrections
   if not refGroups then return 'Reference frame has no mask.' end
 
-  -- One subject per correction that carries an object mask, in panel order.
-  local refPts, subjects = {}, 0
-  for _, corr in ipairs(refGroups) do
-    local pt = nil
-    for _, m in ipairs(corr.CorrectionMasks or {}) do
+  -- One subject per OBJECT COMPONENT, not per correction: a single correction can
+  -- hold several object components (蒙版 1 = 对象 1 + 对象 2, each with its own
+  -- ReferencePoint). Indexing per correction would collapse them onto one point.
+  -- Same iteration order as exportFrames, so k matches the refpoint.txt line.
+  local refObjs, subjects = {}, 0
+  for ci, corr in ipairs(refGroups) do
+    for mi, m in ipairs(corr.CorrectionMasks or {}) do
       if m.What == 'Mask/Image' and tonumber(m.MaskSubType) == 0 then
         local a, b = tostring(m.ReferencePoint or ''):match('([%d%.%-]+)%s+([%d%.%-]+)')
-        pt = { tonumber(a) or 0.5, tonumber(b) or 0.5 }
-        break
+        refObjs[#refObjs + 1] = {
+          k = #refObjs + 1, ci = ci, mi = mi,
+          x = tonumber(a) or 0.5, y = tonumber(b) or 0.5,
+        }
       end
     end
-    refPts[#refPts + 1] = pt
-    if pt then subjects = subjects + 1 end
   end
+  subjects = #refObjs
   local refName = ref:getFormattedMetadata('fileName')
 
   local lines, applied, missing, total = {}, 0, 0, 0
@@ -253,45 +256,66 @@ function M.writeHints(catalog, ref, photos)
       lines[#lines + 1] = ('%s  skipped: no coordinates'):format(leaf)
     else
       local groups = deepcopy(refGroups)
+
+      -- One delta per object component of the reference frame. A component with
+      -- no hint keeps its hint (its digest is still cleared so LR re-derives it).
+      local deltas, corrDelta = {}, {}
+      for _, o in ipairs(refObjs) do
+        local h = nil
+        if perObj then
+          h = perObj[o.k]
+          -- single-subject hints may be written without the #k suffix
+          if not h and subjects == 1 then h = perObj[1] end
+        end
+        local x, y = nil, nil
+        if h then
+          x, y = h[1], h[2]
+        elseif hints.offset then
+          x, y = o.x + hints.offset[1], o.y + hints.offset[2]
+        end
+        if x and y and not (x <= 0 or x >= 1 or y <= 0 or y >= 1) then
+          local d = { dx = x - o.x, dy = y - o.y, x = x, y = y }
+          deltas[o.ci] = deltas[o.ci] or {}
+          deltas[o.ci][o.mi] = d
+          if not corrDelta[o.ci] then corrDelta[o.ci] = d end
+        end
+      end
+
       local touched, dabs, shifted = 0, 0, 0
       for ci, corr in ipairs(groups) do
-        local refPt = refPts[ci]
-        if refPt then
-          -- 1-based index of this subject among the object-bearing corrections
-          local k = 0
-          for j = 1, ci do if refPts[j] then k = k + 1 end end
-          local h = nil
-          if perObj then h = perObj[k] or perObj[1] end
-          local x, y = nil, nil
-          if h then
-            x, y = h[1], h[2]
-          elseif hints.offset then
-            x, y = refPt[1] + hints.offset[1], refPt[2] + hints.offset[2]
-          end
-          if x and y and not (x <= 0 or x >= 1 or y <= 0 or y >= 1) then
-            local dx, dy = x - refPt[1], y - refPt[2]
-            for _, m in ipairs(corr.CorrectionMasks or {}) do
-              if m.What == 'Mask/Image' and tonumber(m.MaskSubType) == 0 then
-                m.ReferencePoint = string.format('%.6f %.6f', x, y)
+        local cd = corrDelta[ci]
+        if cd then
+          local firstD = nil
+          for mi, m in ipairs(corr.CorrectionMasks or {}) do
+            local d = (deltas[ci] or {})[mi]
+            -- brush / gradient components follow the first object of their own
+            -- correction (they were drawn together with it)
+            local u = d or cd
+            if m.What == 'Mask/Image' and tonumber(m.MaskSubType) == 0 then
+              if d then
+                m.ReferencePoint = string.format('%.6f %.6f', d.x, d.y)
                 m.Origin = nil
-                dabs = dabs + shiftGesture(m.Gesture, dx, dy)
-              else
-                dabs = dabs + shiftGesture(m.Gesture, dx, dy)
-                if type(m.Dabs) == 'table' then dabs = dabs + shiftDabs(m.Dabs, dx, dy) end
-                if type(m.Left) == 'number' then m.Left = m.Left + dx end
-                if type(m.Right) == 'number' then m.Right = m.Right + dx end
-                if type(m.Top) == 'number' then m.Top = m.Top + dy end
-                if type(m.Bottom) == 'number' then m.Bottom = m.Bottom + dy end
-                if type(m.X) == 'number' then m.X = m.X + dx end
-                if type(m.Y) == 'number' then m.Y = m.Y + dy end
+                dabs = dabs + shiftGesture(m.Gesture, d.dx, d.dy)
+                shifted = shifted + 1
+                if not firstD then firstD = d end
               end
-              m.MaskDigest, m.InputDigest, m.LocalInputDigest = nil, nil, nil
-              m.MaskActive = true
-              touched = touched + 1
+            else
+              dabs = dabs + shiftGesture(m.Gesture, u.dx, u.dy)
+              if type(m.Dabs) == 'table' then dabs = dabs + shiftDabs(m.Dabs, u.dx, u.dy) end
+              if type(m.Left) == 'number' then m.Left = m.Left + u.dx end
+              if type(m.Right) == 'number' then m.Right = m.Right + u.dx end
+              if type(m.Top) == 'number' then m.Top = m.Top + u.dy end
+              if type(m.Bottom) == 'number' then m.Bottom = m.Bottom + u.dy end
+              if type(m.X) == 'number' then m.X = m.X + u.dx end
+              if type(m.Y) == 'number' then m.Y = m.Y + u.dy end
             end
-            corr.CorrectionReferenceX = x
-            corr.CorrectionReferenceY = y
-            shifted = shifted + 1
+            m.MaskDigest, m.InputDigest, m.LocalInputDigest = nil, nil, nil
+            m.MaskActive = true
+            touched = touched + 1
+          end
+          if firstD then
+            corr.CorrectionReferenceX = firstD.x
+            corr.CorrectionReferenceY = firstD.y
           end
         end
       end
@@ -307,8 +331,8 @@ function M.writeHints(catalog, ref, photos)
         end)
         if wok then
           applied = applied + 1
-          lines[#lines + 1] = ('%s  -> %d/%d subjects, components=%d dabs=%d'):format(leaf, shifted, subjects, touched, dabs)
-          M.log(('wrote %s -> %d/%d subjects components=%d dabs=%d'):format(leaf, shifted, subjects, touched, dabs))
+          lines[#lines + 1] = ('%s  -> %d/%d objects, components=%d dabs=%d'):format(leaf, shifted, subjects, touched, dabs)
+          M.log(('wrote %s -> %d/%d objects components=%d dabs=%d'):format(leaf, shifted, subjects, touched, dabs))
         else
           lines[#lines + 1] = ('%s  FAILED: %s'):format(leaf, tostring(werr))
           M.log('FAILED ' .. tostring(werr))

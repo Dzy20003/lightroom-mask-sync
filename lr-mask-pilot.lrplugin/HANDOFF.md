@@ -100,20 +100,48 @@ Paint 的 Dabs、圆形的 Left/Right/Top/Bottom、渐变的 X/Y。
 另一个坑：给对象蒙版塞 4 点矩形手势（想模拟"拖框"）会被 LR 拒绝并清空笔迹，
 导致整张蒙版失效。框选提示的编码方式未查明，**不要用**（代码里 `--with-box` 默认关闭）。
 
-## 多主体（v0.2.0）
+## 多主体（v0.3.0）：按**对象组件**编号，不是按蒙版
 
-参考帧上可以有多个"对象"蒙版，每个是一道独立 correction，各自带自己的提示点。
-数据流按 **对象序号 k** 贯通：
+数据流按"参考帧上的每个 \`Mask/Image\` 对象组件"编号 k。两种真实结构都必须支持：
+
+**0491 式**——两个对象分属两道蒙版：
+
+\`\`\`
+correction 1 = { Mask/Paint, Mask/Image(对象 1) }   refPt 0.423828, 0.501466
+correction 2 = { Mask/Paint, Mask/Image(对象 2) }   refPt 0.583984, 0.419355
+\`\`\`
+
+**0496 式**——两个对象在**同一道**蒙版里（2026-12-14 从目录里读出）：
+
+\`\`\`
+correction 1 "蒙版 1" = {
+  { What="Mask/Image", MaskSubType=0, ReferencePoint="0.283203 0.530792", MaskName="对象 1", Gesture={ 2883 dabs } },
+  { What="Mask/Image", MaskSubType=0, ReferencePoint="0.500000 0.410557", MaskName="对象 2", Gesture={ ... } },
+}
+\`\`\`
+
+注意 0496 里每个对象组件的 \`Gesture\` 自带一大段涂抹笔迹（没有独立的 \`Mask/Paint\` 组件），
+所以必须**按组件各自的位移**平移它自己的笔迹。
+
+v0.2.0 是**按 correction** 取"该蒙版里第一个对象"的，遇到 0496 这种结构会把第二个对象
+也顶到第一个对象的位移上——这就是 v0.3.0 要修的东西。
+
+### 数据格式（未变）
 
 | 文件 | 格式 |
 | --- | --- |
-| \`refpoint.txt\` | 第 1 行参考帧文件名；之后**每个对象一行**：\`x y bbox\` |
+| \`refpoint.txt\` | 第 1 行参考帧文件名；之后**每个对象组件一行**：\`x y bbox\` |
 | \`hints.txt\` | 每帧每个对象一行：\`<文件名>#<k> x y\` |
 
-- 追踪端对每个 k 独立追踪（视频预测器一次喂多个 obj_id），失败再逐帧兜底
-- 写回端按 correction 顺序比对 \`refPts[ci]\`：第 k 个带对象组件的 correction 取 \`hints[#k]\`，
-  用它自己的参考点算 \`dx,dy\`，只平移该 correction 的全部组件
-- 只有 1 个对象时格式退化为 \`<文件名>#1\`，与旧版单点完全等价（实测坐标逐位一致）
+### 写回规则
+
+- 编号顺序 = 先 correction 再组件，与 \`refpoint.txt\` 的行序严格一致
+- 每个对象组件 → 用**自己**的参考点算 \`dx,dy\`，只平移**自己**的 \`Gesture\`
+- 同一道蒙版里的涂抹/渐变组件 → 跟随该蒙版**第一个**对象组件的位移
+- 被触及的组件一律清空 \`MaskDigest/InputDigest/LocalInputDigest\`、置 \`MaskActive\`
+- \`CorrectionReferenceX/Y\` 取该蒙版第一个对象的**新**坐标
+- 某个对象拿不到坐标就原地不动（digest 仍清空），**绝不**退化成把两个对象叠到同一点
+- 单对象时 \`hints.txt\` 允许省略 \`#k\`，与旧版单点逐位等价
 - 读取 refpoint/manifest 用 \`utf-8-sig\`，容忍别的工具写出的 BOM
 
 ## 迁移与调用链上的两个坑
@@ -125,21 +153,33 @@ Paint 的 Dabs、圆形的 Left/Right/Top/Bottom、渐变的 X/Y。
   \`track_frames.py\` 现在用 \`Path(__file__).resolve().parent.parent / "lr-mask-pilot.lrplugin"\`，
   \`resolve()\` 会跟随 \`C:\lrmask\` 联接，两种调用方式都对。
 
+## 离线回归测试
+
+\`lr-mask-tools\tests\sim_writehints.js\` 把**真实的 core.lua** 装进 fengari（纯 JS 的 Lua 虚拟机），
+配一套假的 LR API 和真实的蒙版文本，断言每个组件写回后的提示点与首个笔迹点。
+不启动 Lightroom 就能验证写回逻辑。
+
+\`\`\`
+pnpm add fengari                                   # 任意目录，用 FENGARI=<dir> 指过去
+python probes/export_masks_text.py _DSC0496 masks.txt
+node lr-mask-tools/tests/sim_writehints.js masks.txt
+\`\`\`
+
+三个场景：同一道蒙版内两个对象（各自独立位移）、只有单条无编号坐标（第二个对象原地不动）、
+两道蒙版各一个对象（0491 式不受影响）。
+
 ## 已知限制
 
-- **AI 重算要手动点 ⚠**：这是当前唯一的非自动化环节
 - **复杂背景会失败**：纹理密集（枝叶、飞鸟）时单点提示不稳定，干净背景成功率高
-- **单目标**：一次只跟一个对象；多人/多主体需要扩展
-- **CPU 推理**：约 2 秒/帧；GPU 版 torch 因网速未装（CUDA wheel 2.77GB）
+- **推理**：GPU 292 ms/帧（RTX 4060 Laptop 8GB）；CPU 兜底 4755 ms/帧
 - **对象蒙版判定靠眼**：脚本只给面积比/触边等启发式，结论仍需人看
+- **同一道蒙版内多个对象的验证**：逻辑已离线验证，实机（0496）尚待跑一遍确认落点
 
 ## 如果继续做
 
-1. 补最后一环：UI 自动化点 ⚠（pywinauto / FlaUI），做到一键全自动
-2. 复杂场景：把笔迹包围盒作为 box 提示一起喂给 SAM（`--box` 已支持，未调优）
-3. 多目标：按 `obj_id` 分别追踪，逐个写蒙版
-4. GPU：空闲时后台拉 CUDA wheel，推理提速约 20 倍
-5. 批量与回滚：整组日志、失败帧队列、逐张撤销
+1. 复杂场景：把笔迹包围盒作为 box 提示一起喂给 SAM（`--box` 已支持，未调优）
+2. 批量与回滚：整组日志、失败帧队列、逐张撤销
+3. 参考帧没有对象蒙版的帧：目前整张跳过，可考虑用相邻帧的追踪结果补
 
 ## 环境
 
