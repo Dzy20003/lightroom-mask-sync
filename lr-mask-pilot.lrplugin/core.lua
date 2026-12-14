@@ -23,9 +23,18 @@ local function deepcopy(v)
   return r
 end
 
+-- hints.txt lines:   <filename>[#k] <x> <y>
+-- k is the 1-based index of the object mask in the reference frame (the order the
+-- masks appear in the Masking panel). Two subjects = two lines per photo.
+local function addHint(store, key, k, x, y)
+  local list = store[key]
+  if not list then list = {} store[key] = list end
+  list[k] = { x, y }
+end
+
 local function parseHints()
   local path = LrPathUtils.child(_PLUGIN.path, 'hints.txt')
-  local hints = { byLeaf = {}, byBase = {}, offset = nil }
+  local hints = { byLeaf = {}, byBase = {}, offset = nil, objects = 0 }
   local fh = io.open(path, 'r')
   if not fh then return nil end
   for line in fh:lines() do
@@ -39,9 +48,12 @@ local function parseHints()
           if parts[1] == 'offset' then
             hints.offset = { x, y }
           else
-            local v = { x, y }
-            hints.byLeaf[parts[1]] = v
-            hints.byBase[(parts[1]:gsub('%.[^%.]+$', ''))] = v
+            local name, k = parts[1]:match('^(.-)#(%d+)$')
+            if not name then name, k = parts[1], 1 end
+            k = tonumber(k) or 1
+            addHint(hints.byLeaf, name, k, x, y)
+            addHint(hints.byBase, (name:gsub('%.[^%.]+$', '')), k, x, y)
+            if k > hints.objects then hints.objects = k end
           end
         end
       end
@@ -158,12 +170,14 @@ function M.exportFrames(catalog, photos)
 
   local mf = io.open(LrPathUtils.child(frames, 'manifest.txt'), 'wb')
   if mf then mf:write(table.concat(manifest, '\n') .. '\n') mf:close() end
-  -- reference (primary) photo's object-mask hint
+
+  -- Every object mask of the reference (primary) photo, one line each, in panel order.
   local ref = catalog:getTargetPhoto()
   local refNote = 'refpoint.txt: target photo has no object mask'
   if ref then
     local pname = tostring(ref:getFormattedMetadata('fileName'))
     local groups = ref:getDevelopSettings().MaskGroupBasedCorrections
+    local out = { pname }
     for _, corr in ipairs(groups or {}) do
       for _, m in ipairs(corr.CorrectionMasks or {}) do
         if m.What == 'Mask/Image' and tonumber(m.MaskSubType) == 0 and m.ReferencePoint then
@@ -188,16 +202,14 @@ function M.exportFrames(catalog, photos)
           end
           local bbox = ''
           if maxx > 0 then bbox = string.format('%.4f,%.4f,%.4f,%.4f', minx, miny, maxx, maxy) end
-          local rf = io.open(LrPathUtils.child(frames, 'refpoint.txt'), 'wb')
-          if rf then
-            rf:write(string.format('%s\n%s %s\n%s\n', pname, a or '0.5', b or '0.5', bbox))
-            rf:close()
-          end
-          refNote = ('refpoint.txt: %s  %s'):format(pname, tostring(m.ReferencePoint))
-          break
+          out[#out + 1] = string.format('%s %s %s', a or '0.5', b or '0.5', bbox)
         end
       end
     end
+    local rf = io.open(LrPathUtils.child(frames, 'refpoint.txt'), 'wb')
+    if rf then rf:write(table.concat(out, '\n') .. '\n') rf:close() end
+    local n = #out - 1
+    if n > 0 then refNote = ('refpoint.txt: %s  %d object mask(s)'):format(pname, n) end
   end
 
   return done, #photos, skipped, refNote
@@ -211,14 +223,19 @@ function M.writeHints(catalog, ref, photos)
   local refGroups = ref:getDevelopSettings().MaskGroupBasedCorrections
   if not refGroups then return 'Reference frame has no mask.' end
 
-  local rx, ry = 0.5, 0.5
+  -- One subject per correction that carries an object mask, in panel order.
+  local refPts, subjects = {}, 0
   for _, corr in ipairs(refGroups) do
+    local pt = nil
     for _, m in ipairs(corr.CorrectionMasks or {}) do
-      if m.What == 'Mask/Image' and tonumber(m.MaskSubType) == 0 and m.ReferencePoint then
-        local a, b = tostring(m.ReferencePoint):match('([%d%.%-]+)%s+([%d%.%-]+)')
-        if a then rx, ry = tonumber(a), tonumber(b) end
+      if m.What == 'Mask/Image' and tonumber(m.MaskSubType) == 0 then
+        local a, b = tostring(m.ReferencePoint or ''):match('([%d%.%-]+)%s+([%d%.%-]+)')
+        pt = { tonumber(a) or 0.5, tonumber(b) or 0.5 }
+        break
       end
     end
+    refPts[#refPts + 1] = pt
+    if pt then subjects = subjects + 1 end
   end
   local refName = ref:getFormattedMetadata('fileName')
 
@@ -226,40 +243,34 @@ function M.writeHints(catalog, ref, photos)
   for _, photo in ipairs(photos) do
     local leaf = LrPathUtils.leafName(photo:getRawMetadata('path'))
     local base = LrPathUtils.removeExtension(leaf)
-    local xy = hints.byLeaf[leaf] or hints.byBase[base]
+    local perObj = hints.byLeaf[leaf] or hints.byBase[base]
 
     if photo ~= ref then total = total + 1 end
     if photo == ref then
       lines[#lines + 1] = ('%s  [reference frame, skipped]'):format(leaf)
-    elseif not (xy or hints.offset) then
+    elseif not perObj and not hints.offset then
       missing = missing + 1
       lines[#lines + 1] = ('%s  skipped: no coordinates'):format(leaf)
     else
-      local x, y
-      if xy then x, y = xy[1], xy[2]
-      else x, y = rx + hints.offset[1], ry + hints.offset[2] end
-
-      if x <= 0 or x >= 1 or y <= 0 or y >= 1 then
-        lines[#lines + 1] = ('%s  skipped: out of range (%.4f, %.4f)'):format(leaf, x, y)
-      else
-        local groups = deepcopy(refGroups)
-        local touched, dabs = 0, 0
-        for _, corr in ipairs(groups) do
-          local comps = corr.CorrectionMasks or {}
-          local dx, dy, hasObj = 0, 0, false
-          for _, m in ipairs(comps) do
-            if m.What == 'Mask/Image' and tonumber(m.MaskSubType) == 0 then
-              local ox, oy = rx, ry
-              if m.ReferencePoint then
-                local a, b = tostring(m.ReferencePoint):match('([%d%.%-]+)%s+([%d%.%-]+)')
-                if a then ox, oy = tonumber(a), tonumber(b) end
-              end
-              dx, dy = x - ox, y - oy
-              hasObj = true
-            end
+      local groups = deepcopy(refGroups)
+      local touched, dabs, shifted = 0, 0, 0
+      for ci, corr in ipairs(groups) do
+        local refPt = refPts[ci]
+        if refPt then
+          -- 1-based index of this subject among the object-bearing corrections
+          local k = 0
+          for j = 1, ci do if refPts[j] then k = k + 1 end end
+          local h = nil
+          if perObj then h = perObj[k] or perObj[1] end
+          local x, y = nil, nil
+          if h then
+            x, y = h[1], h[2]
+          elseif hints.offset then
+            x, y = refPt[1] + hints.offset[1], refPt[2] + hints.offset[2]
           end
-          if hasObj then
-            for _, m in ipairs(comps) do
+          if x and y and not (x <= 0 or x >= 1 or y <= 0 or y >= 1) then
+            local dx, dy = x - refPt[1], y - refPt[2]
+            for _, m in ipairs(corr.CorrectionMasks or {}) do
               if m.What == 'Mask/Image' and tonumber(m.MaskSubType) == 0 then
                 m.ReferencePoint = string.format('%.6f %.6f', x, y)
                 m.Origin = nil
@@ -280,9 +291,15 @@ function M.writeHints(catalog, ref, photos)
             end
             corr.CorrectionReferenceX = x
             corr.CorrectionReferenceY = y
+            shifted = shifted + 1
           end
         end
+      end
 
+      if shifted == 0 then
+        missing = missing + 1
+        lines[#lines + 1] = ('%s  skipped: no usable coordinates'):format(leaf)
+      else
         local wok, werr = LrTasks.pcall(function()
           catalog:withWriteAccessDo('MaskHint write', function()
             photo:applyDevelopSettings({ MaskGroupBasedCorrections = groups }, 'MaskHint write', true)
@@ -290,8 +307,8 @@ function M.writeHints(catalog, ref, photos)
         end)
         if wok then
           applied = applied + 1
-          lines[#lines + 1] = ('%s  -> (%.4f, %.4f) components=%d dabs=%d'):format(leaf, x, y, touched, dabs)
-          M.log(('wrote %s -> %.4f,%.4f components=%d dabs=%d'):format(leaf, x, y, touched, dabs))
+          lines[#lines + 1] = ('%s  -> %d/%d subjects, components=%d dabs=%d'):format(leaf, shifted, subjects, touched, dabs)
+          M.log(('wrote %s -> %d/%d subjects components=%d dabs=%d'):format(leaf, shifted, subjects, touched, dabs))
         else
           lines[#lines + 1] = ('%s  FAILED: %s'):format(leaf, tostring(werr))
           M.log('FAILED ' .. tostring(werr))
