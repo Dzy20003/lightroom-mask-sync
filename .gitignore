@@ -1,0 +1,14 @@
+# 虚拟环境与下载缓存
+.venv/
+wheels/
+*.whl
+
+# 模型权重（323MB，按需下载）
+lr-mask-tools/ckpt/
+
+# 运行产物
+lr-mask-tools/review/
+lr-mask-pilot.lrplugin/hints.report.json
+__pycache__/
+*.pyc
+*.log
