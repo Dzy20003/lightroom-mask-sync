@@ -24,7 +24,9 @@ CONFIG = "configs/sam2.1/sam2.1_hiera_b+.yaml"
 TEMP = Path(os.environ.get("TEMP", r"C:\Windows\Temp"))
 FRAMES = TEMP / "lrmask_frames"
 STATUS = TEMP / "lrmask_track_status.txt"
-DEFAULT_OUT = r"C:\Users\28013\Documents\deepseek-harness\项目\lr-mask-pilot.lrplugin\hints.txt"
+# hints.txt lives in the sibling plug-in folder. Resolve the real path so this also
+# works when the script is started through the C:\lrmask junction.
+DEFAULT_OUT = str(Path(__file__).resolve().parent.parent / "lr-mask-pilot.lrplugin" / "hints.txt")
 
 
 def read_manifest(frames: Path):

@@ -100,6 +100,15 @@ Paint 的 Dabs、圆形的 Left/Right/Top/Bottom、渐变的 X/Y。
 另一个坑：给对象蒙版塞 4 点矩形手势（想模拟"拖框"）会被 LR 拒绝并清空笔迹，
 导致整张蒙版失效。框选提示的编码方式未查明，**不要用**（代码里 `--with-box` 默认关闭）。
 
+## 迁移与调用链上的两个坑
+
+- **\`LrTasks.execute\` 不认带引号的双路径命令行**：\`"py.exe" "script.py"\` 会 0.1 秒就返回 1，
+  进程根本没起来。改成调用 \`C:\lrmask\run_track.cmd\` 包装脚本，并把 python 输出重定向到
+  \`%TEMP%\lrmask_track_console.txt\`，失败时弹窗会带上控制台尾部。
+- **\`hints.txt\` 的输出路径不能写死**：仓库迁移后旧绝对路径失效。
+  \`track_frames.py\` 现在用 \`Path(__file__).resolve().parent.parent / "lr-mask-pilot.lrplugin"\`，
+  \`resolve()\` 会跟随 \`C:\lrmask\` 联接，两种调用方式都对。
+
 ## 已知限制
 
 - **AI 重算要手动点 ⚠**：这是当前唯一的非自动化环节

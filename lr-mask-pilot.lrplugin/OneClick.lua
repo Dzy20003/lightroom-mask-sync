@@ -19,7 +19,9 @@ local core = coreOk and coreOrErr or nil
 
 local PY = 'C:\\lrmask\\.venv\\Scripts\\python.exe'
 local TRACK = 'C:\\lrmask\\track_frames.py'
+local WRAPPER = 'C:\\lrmask\\run_track.cmd'
 local STATUS = 'C:\\Users\\28013\\AppData\\Local\\Temp\\lrmask_track_status.txt'
+local CONSOLE = 'C:\\Users\\28013\\AppData\\Local\\Temp\\lrmask_track_console.txt'
 
 local function readStatus()
   local f = io.open(STATUS, 'r')
@@ -61,11 +63,22 @@ LrTasks.startAsyncTask(function()
         :format(done, want, detail, core.LOG)
     end
 
-    -- 2) run the tracker (blocks this task, not the app)
+    -- 2) run the tracker through the .cmd wrapper: LrTasks.execute does not
+    --    reliably parse a quoted two-path command line.
     local t0 = os.clock()
-    local code = LrTasks.execute(('"%s" "%s"'):format(PY, TRACK))
+    local f = io.open(STATUS, 'wb')
+    if f then f:close() end           -- drop the stale status first
+    local code = LrTasks.execute(WRAPPER)
     local secs = os.clock() - t0
-    local status = readStatus() or '(no status file)'
+    local status = readStatus() or '(no status file written)'
+    if code ~= 0 then
+      local cf = io.open(CONSOLE, 'r')
+      if cf then
+        local tail = cf:read('*a') or ''
+        cf:close()
+        status = status .. '\n--- console ---\n' .. tail:sub(-1200)
+      end
+    end
     core.log(('track exit=%s %.1fs %s'):format(tostring(code), secs, status))
     if code ~= 0 then
       return ('Tracker failed (exit %s) after %.1fs\n\n%s\n\nlog: %s')
