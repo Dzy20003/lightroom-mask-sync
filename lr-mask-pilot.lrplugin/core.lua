@@ -174,6 +174,11 @@ function M.exportFrames(catalog, photos)
               local dx, dy = tostring(dab):match('^%a+%s*([%d%.%-]+)%s*([%d%.%-]+)$')
               if dx then
                 dx, dy = tonumber(dx), tonumber(dy)
+                -- only 0..1 fractions are real positions; anything else (radius,
+                -- pressure, a stray token) would poison the bbox.
+                if not (dx >= 0 and dx <= 1 and dy >= 0 and dy <= 1) then dx = nil end
+              end
+              if dx then
                 if dx < minx then minx = dx end
                 if dy < miny then miny = dy end
                 if dx > maxx then maxx = dx end

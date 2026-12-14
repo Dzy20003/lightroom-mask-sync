@@ -81,8 +81,18 @@ def main():
         args.point = lines[1].strip().replace(" ", ",")
         print(f"point from refpoint.txt: {args.point}")
         if not args.box and len(lines) >= 3 and lines[2].strip().count(",") == 3:
-            args.box = lines[2].strip()
-            print(f"box from refpoint.txt: {args.box}")
+            raw = lines[2].strip()
+            try:
+                b = [float(v) for v in raw.split(",")]
+            except ValueError:
+                b = []
+            # Guard against a garbled bbox: every value must be a fraction and the
+            # rectangle must be non-degenerate, otherwise it is worse than no box.
+            if len(b) == 4 and all(0.0 <= v <= 1.0 for v in b) and b[0] < b[2] and b[1] < b[3]:
+                args.box = raw
+                print(f"box from refpoint.txt: {args.box}")
+            else:
+                print(f"box from refpoint.txt IGNORED (out of range): {raw}")
 
     ref_idx = next((i for i, (_p, n) in enumerate(items) if Path(n).stem == Path(args.ref).stem), None)
     if ref_idx is None:
