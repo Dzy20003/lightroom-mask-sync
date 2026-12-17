@@ -90,9 +90,9 @@ Lightroom Classic 为一组连拍照片同步对象识别时，重新识别经�
 
 ### What it is
 
-When Lightroom Classic syncs an "object" mask across a burst, it copies a **hint** (a reference point / gesture) rather than a computed mask. As the subject moves, the result often lands in the wrong place and you end up fixing every photo by hand.
+When Lightroom Classic syncs an "object" mask across a burst, the recognition often lands in the wrong place (for example it picks up only the bird's belly) or fails to recognise anything, so you end up drawing every photo by hand. The reason is that when LR syncs an "object" mask to the other burst photos, it copies a **hint** (a reference point / gesture) rather than the computed mask, so once the subject moves in the frame the mask becomes offset.
 
-**Lightroom Mask Sync** relocates the subject per frame locally with [SAM 2.1](https://github.com/facebookresearch/sam2), writes the correct hint into each photo's mask, and lets Lightroom recompute. It has been used on roughly a year's worth of photos, with good results apart from a few frames where Lightroom's own object recognition is weak.
+**Lightroom Mask Sync** relocates the object per frame locally with [SAM 2.1](https://github.com/facebookresearch/sam2), writes the correct hint back into each photo's mask, and lets Lightroom recompute. Tested on a large number of bird burst photos (1-3 objects per frame); it performs well apart from a few photos where Lightroom's own object recognition is weak.
 
 ### Download
 
@@ -107,7 +107,7 @@ Both packages are functionally identical; only the UI language differs. Each zip
 
 - **One click**: select the whole group (primary = reference frame), click once: export frames -> SAM 2.1 tracking -> write masks -> trigger Lightroom AI recompute. A progress bar appears top-left in Lightroom.
 - **Three menu entries** (Library -> Plug-in Extras):
-  - **Mask Sync** — single-subject reference keeps the previous flow; multi-subject mirrors the reference structure
+  - **Mask Sync** — detects the object count automatically; with multiple subjects it copies the reference frame's mask structure
   - **Multi-Object Sync (One Mask)** — all objects in one mask
   - **Multi-Object Sync (Per-Object Masks)** — one mask per object
 - **Object masks first**: the SAM selection goes into the component's `Gesture` seed; Lightroom's recomputed mask is still a native object mask you can edit
@@ -147,10 +147,12 @@ See the README inside the zip for the full steps.
 3. Writes each frame's SAM selection / reference point into that photo's object-mask component (`Mask/Image` Gesture + ReferencePoint) and clears digests;
 4. `catalog:updateAISettings()` lets Lightroom recompute. Only object-recognition masks are changed; other mask types and local settings are untouched.
 
-### Limitations
+### Notes
 
-- When the subject fills almost the whole frame, Lightroom's own "Subject" mask is often better; the plug-in is most useful when the subject occupies a smaller part of the frame.
-- On a few photos Lightroom's object recognition still has some error (down to Lightroom's own model).
+- When the object fills almost the whole frame, Lightroom's own "Subject" mask is faster and more accurate; use the plug-in when "Subject" does not work well.
+- The photos in a group should keep the same aspect ratio (needs further testing).
+- For groups with three or more objects, or with overlapping subjects, treat the plug-in as an assistant - manual fixes are usually needed.
+- On a few photos Lightroom's object recognition is still off (probably a limitation of Lightroom's own recognition model).
 - Windows only for now.
 
 ### Repository layout
