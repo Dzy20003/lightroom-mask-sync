@@ -66,7 +66,11 @@ def read_reference(frames: Path):
             try:
                 b = [float(v) for v in parts[2].split(",")]
                 if all(0.0 <= v <= 1.0 for v in b) and b[0] < b[2] and b[1] < b[3]:
-                    box = b
+                    # A brush-stroke bbox can be a tiny 0.03% patch: as a SAM box
+                    # prompt that traps the mask inside the stroke. Ignore boxes
+                    # that are too small to describe the whole subject.
+                    if (b[2] - b[0]) * (b[3] - b[1]) >= 0.005:
+                        box = b
             except ValueError:
                 box = None
         objects.append({"pt": (x, y), "box": box})
@@ -139,11 +143,30 @@ def main():
 
     pred = SAM2ImagePredictor(build_sam2(CONFIG, str(CKPT), device=device))
 
+    def pick_object(masks, scores):
+        """A point hint gives SAM three candidates: part / whole / background.
+        Drop the ones whose bbox fills nearly the whole frame (background) and
+        take the largest of the rest."""
+        cands = []
+        for m in masks:
+            ys, xs = np.nonzero(m)
+            if len(xs) == 0:
+                continue
+            bw = (xs.max() - xs.min() + 1) / float(m.shape[1])
+            bh = (ys.max() - ys.min() + 1) / float(m.shape[0])
+            if bw >= 0.9 and bh >= 0.9:
+                continue
+            cands.append((int(m.sum()), m))
+        if not cands:
+            return masks[0]
+        cands.sort(key=lambda t: -t[0])
+        return cands[0][1]
+
     def segment(path, pt_norm, box_norm):
         im = load(path)
         ww, hh = im.size
         pred.set_image(np.array(im))
-        kw = {"multimask_output": False}
+        kw = {"multimask_output": True}
         if pt_norm is not None:
             pts = np.asarray(pt_norm, dtype=np.float32).reshape(-1, 2)
             kw["point_coords"] = pts * np.array([ww, hh], dtype=np.float32)
@@ -151,15 +174,21 @@ def main():
         if box_norm is not None:
             b = np.asarray(box_norm, dtype=np.float32)
             kw["box"] = np.array([b[0] * ww, b[1] * hh, b[2] * ww, b[3] * hh], dtype=np.float32)
-        masks, _s, _ = pred.predict(**kw)
-        return masks[0].astype(bool)
+        masks, scores, _ = pred.predict(**kw)
+        return pick_object(masks, scores).astype(bool)
+
+    # (frame index, subject k) -> boolean mask at frame resolution
+    mask_store = {}
 
     # ---- reference frame: one mask per subject ----
-    ref_met = []
+    ref_met, ref_masks = [], []
     for k, obj in enumerate(objects):
-        met = metrics(segment(items[ref_idx][0], np.array([obj["pt"]], np.float32), obj["box"]))
+        mk = segment(items[ref_idx][0], np.array([obj["pt"]], np.float32), obj["box"])
+        met = metrics(mk)
         if not met:
             sys.exit(f"reference frame produced an empty mask for subject {k + 1}")
+        mask_store[(ref_idx, k)] = mk
+        ref_masks.append(mk)
         ref_met.append(met)
 
     # ---- try the video predictor once for all subjects ----
@@ -172,23 +201,22 @@ def main():
         ww, hh = load(items[ref_idx][0]).size
         vp = build_sam2_video_predictor(CONFIG, str(CKPT), device=device)
         st = vp.init_state(video_path=str(scratch))
-        for k, obj in enumerate(objects):
-            kw = {"points": np.array([obj["pt"]], np.float32) * np.array([ww, hh], np.float32),
-                  "labels": np.array([1], np.int32)}
-            if obj["box"]:
-                b = np.array(obj["box"], np.float32)
-                kw["box"] = np.array([b[0] * ww, b[1] * hh, b[2] * ww, b[3] * hh], np.float32)
-            vp.add_new_points_or_box(st, frame_idx=ref_idx, obj_id=k, **kw)
+        for k in range(len(objects)):
+            # Seed the video with the whole-object mask picked above; a bare
+            # point made the tracker lock onto a small part of the subject.
+            vp.add_new_mask(st, frame_idx=ref_idx, obj_id=k, mask=ref_masks[k])
         got = 0
         for reverse in (False, True):
             for fi, ids, logits in vp.propagate_in_video(st, reverse=reverse):
                 for i, oid in enumerate(ids):
-                    met = metrics((logits[i, 0] > 0.0).cpu().numpy())
+                    mk = (logits[i, 0] > 0.0).cpu().numpy()
+                    met = metrics(mk)
                     if not met:
                         continue
                     ref_area = ref_met[oid]["area"]
                     if met["area"] <= ref_area * 8:
                         per_frame.setdefault(fi, {})[oid] = met
+                        mask_store[(fi, oid)] = mk
                         got += 1
         print(f"video predictor: {got} subject-frames masked")
         shutil.rmtree(scratch, ignore_errors=True)
@@ -211,16 +239,33 @@ def main():
             for j in anchors:
                 met = per_frame[j][k]
                 cx, cy = met["centroid"]
-                cand = metrics(segment(items[i][0], np.array([[cx, cy]], np.float32), sized_box(ref_met[k], cx, cy)))
+                cand_m = segment(items[i][0], np.array([[cx, cy]], np.float32), sized_box(ref_met[k], cx, cy))
+                cand = metrics(cand_m)
                 if cand and cand["area"] <= ref_met[k]["area"] * 8:
                     per_frame.setdefault(i, {})[k] = cand
+                    mask_store[(i, k)] = cand_m
                     filled = True
                     break
             if not filled:
-                cand = metrics(segment(items[i][0],
-                                       np.array([obj["pt"]], np.float32), obj["box"]))
+                cand_m = segment(items[i][0], np.array([obj["pt"]], np.float32), obj["box"])
+                cand = metrics(cand_m)
                 if cand and cand["area"] <= ref_met[k]["area"] * 8:
                     per_frame.setdefault(i, {})[k] = cand
+                    mask_store[(i, k)] = cand_m
+
+    # ---- dump masks for brush-mask mode ----
+    mask_dir = frames / "masks"
+    if mask_dir.exists():
+        for old in mask_dir.glob("*.png"):
+            old.unlink()
+    mask_dir.mkdir(parents=True, exist_ok=True)
+    saved_masks = 0
+    for (i, k), mk in sorted(mask_store.items()):
+        stem = Path(items[i][1]).stem
+        img = Image.fromarray((mk.astype(np.uint8) * 255))
+        img.save(mask_dir / f"{stem}__k{k + 1}.png")
+        saved_masks += 1
+    print(f"wrote {saved_masks} masks to {mask_dir}")
 
     # ---- report ----
     od = Path(args.overlay_dir)
@@ -278,6 +323,23 @@ def main():
     (Path(args.out).parent / "hints.report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
     print(f"\nwrote {args.out} ({len(lines)} hint lines for {len(objects)} subject(s))")
+
+    # brush-mask data for the plug-in (optional feature; never fatal)
+    paint_out = Path(args.out).with_name("paint.txt")
+    try:
+        from masks_to_dabs import convert_dir, write_paint
+        subjects_by_photo = convert_dir(mask_dir)
+        if subjects_by_photo:
+            write_paint(subjects_by_photo, paint_out)
+            print(f"wrote {paint_out} ({sum(len(v) for v in subjects_by_photo.values())} subject entries)")
+        else:
+            if paint_out.exists():
+                paint_out.unlink()
+            print("no masks -> paint.txt removed (object mode will be used)")
+    except Exception as exc:  # noqa: BLE001
+        print(f"paint conversion failed: {type(exc).__name__}: {exc}")
+        if paint_out.exists():
+            paint_out.unlink()
     STATUS.write_text(
         "OK {} frames x {} subject(s) -> {} hint lines\nblank frames: {}\nlow confidence: {}\n".format(
             len(items), len(objects), len(lines), ", ".join(blanks) or "none",

@@ -85,9 +85,18 @@ LrTasks.startAsyncTask(function()
         :format(tostring(code), secs, status, core.LOG)
     end
 
-    -- 3) write masks + trigger AI
-    local summary = core.writeHints(catalog, ref, photos)
-    return ('frames: %d/%d   tracking: %.1fs\n\n%s\n\n%s'):format(done, want, secs, status, summary)
+    -- 3) write: brush mode when the tracker produced masks, else object mode
+    local paint = core.readPaint and core.readPaint() or nil
+    local summary, mode
+    if paint and paint.entries > 0 then
+      mode = 'brush (SAM shape)'
+      summary = core.writePaint(catalog, ref, photos) or core.writeHints(catalog, ref, photos)
+    else
+      mode = 'object (ReferencePoint)'
+      summary = core.writeHints(catalog, ref, photos)
+    end
+    return ('frames: %d/%d   tracking: %.1fs   mode: %s\n\n%s\n\n%s')
+      :format(done, want, secs, mode, status, summary)
   end)
 
   if ok then

@@ -194,3 +194,51 @@ node lr-mask-tools/tests/sim_writehints.js masks.txt
   规避中文路径在 cmd 里的编码问题（一键菜单用的就是它）
 - 权重: `lr-mask-tools\ckpt\sam2.1_hiera_base_plus.pt`（323,606,802 字节）
 - 不动 DSH 自带 Python；全部依赖装在项目内
+
+## 画笔模式（v0.6.0）：SAM 形状直接写成画笔蒙版
+
+对象蒙版是"提示 + LR 本地重算"，形状由 LR 决定；画笔蒙版是**纯几何**，LR 按笔迹原样渲染，
+不再跑 AI。要处理的主体换成了小主体（占画面比例小），走这条路更稳。
+
+### 数据链
+
+1. `track_frames.py` 把每帧每个主体的 SAM 掩膜存成 `%TEMP%\lrmask_frames\masks\<stem>__k<N>.png`（二值图）。
+2. `masks_to_dabs.py` 把掩膜转成笔迹：
+   - 距离变换后，只在"半径 r 的圆盘完全在掩膜内"的区域取笔迹点，按扫描线逐行排点
+   - 3 趟递减半径（r → r/2 → r/4）补齐薄边与尖角；自测 IoU 0.987–0.994
+   - 半径是**画面宽度**的分数（Lightroom 的 Radius 单位就是宽度）
+   - 输出 `paint.txt`：`<文件名>#<k> strokes=<n>`，然后每笔一行 `r <半径>` 加若干 `d x y`
+3. `core.readPaint()` 解析成 `byLeaf/byBase → {k → {strokes}}`（k 与 refpoint.txt 行序一致）。
+4. `core.writePaint()` 把参考帧结构深拷贝到每张目标照片，把**被改到的那道蒙版**里的对象组件
+   替换成一个 `Mask/Aggregate`，其 `Masks` 里每笔一个 `Mask/Paint`（自带 MaskID、MaskSyncID、
+   Radius、Flow、CenterWeight=0.9、Dabs）。参考帧本身保持不动。
+   - 同一 correction 里的多个对象组件 → 它们的笔迹合并进同一个 Aggregate
+   - 只替换"带对象组件的 correction"；纯渐变/纯画笔的其它 correction 原样保留
+   - 清掉 correction 级的 InputDigest / LocalInputDigest
+5. `OneClick.lua`：`paint.txt` 有内容就走 `writePaint`，否则回退 `writeHints`（对象模式）。
+
+### 结构事实（2026-12-17 从目录与 autoshade/xmp 文档核实）
+
+- Lightroom 的画笔组是两层：`Mask/Aggregate`（MaskName、MaskBlendMode、MaskValue、MaskInverted、MaskSyncID）
+  → 子节点 `Masks` → 每笔 `Mask/Paint`（MaskID、MaskSyncID、Radius、Flow、CenterWeight、Dabs、
+  MaskValue=1、MaskBlendMode=0、MaskInverted=false）
+- `Mask/Paint` 出现在 correction 顶层会被 LR 忽略（autoshade 统计 398/398 都在 Aggregate 里）
+- `Radius` 单位是**画面宽度**；每个 dab 在像素上是圆（故 y 半轴 = r·W/H）
+- LR 自己把手写笔迹按 0.2·r 加密；`Dabs` 里的 `r`/`f`/`h` token 可覆盖初始半径/流量/硬度
+- `CenterWeight` 就是硬度：0 = 软边，1 = 硬边；我们默认 0.9
+- 参考帧只有画笔组时也能跑：`exportFrames` 对没有对象组件的 correction 取 Aggregate 笔迹的质心作 SAM 种子
+
+### 新增文件与测试
+
+- `lr-mask-tools/masks_to_dabs.py`（模块 + 命令行）
+- `lr-mask-tools/tests/sim_writepaint.js`：fengari 里跑真实 `core.writePaint`，断言 Aggregate 的
+  组数、笔数、dab 数、ReferenceX/Y；用例 `node sim_writepaint.js masks_0496.txt`
+- `track_frames.py` 结束时自动调 `convert_dir` 写 `paint.txt`；失败只会删掉 paint.txt，不中断
+- 写回后仍调 `catalog:updateAISettings()`，让 LR 重新渲染蒙版缩略图
+
+### 一个实测得到的事实：LR 会把文本画笔重存成 BrushTable
+
+写入时用文本 `Masks` / `Mask/Paint` 的 Aggregate，LR 能读、能渲染、能继续编辑；但是 LR 保存后会把子节点换成
+`BrushTable_<hash> = "…"` 这种编码表（磁盘上 `Adobe_imageDevelopSettings.text` 里看不到 `What = "Mask/Paint"`）。
+SDK 的 `getDevelopSettings()` 仍返回 `Masks` 表，所以下次读取参考帧的种子点不受影响。
+这条只影响用 SQLite 直接读目录文本的调试脚本，别被 `paint=0` 骗了。

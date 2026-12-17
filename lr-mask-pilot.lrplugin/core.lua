@@ -179,6 +179,9 @@ function M.exportFrames(catalog, photos)
     local groups = ref:getDevelopSettings().MaskGroupBasedCorrections
     local out = { pname }
     for _, corr in ipairs(groups or {}) do
+      -- Object components first; a correction with no object component may still
+      -- carry a painted brush group, whose dab centroid is a usable SAM seed.
+      local emitted = false
       for _, m in ipairs(corr.CorrectionMasks or {}) do
         if m.What == 'Mask/Image' and tonumber(m.MaskSubType) == 0 and m.ReferencePoint then
           local a, b = tostring(m.ReferencePoint):match('([%d%.%-]+)%s+([%d%.%-]+)')
@@ -203,6 +206,34 @@ function M.exportFrames(catalog, photos)
           local bbox = ''
           if maxx > 0 then bbox = string.format('%.4f,%.4f,%.4f,%.4f', minx, miny, maxx, maxy) end
           out[#out + 1] = string.format('%s %s %s', a or '0.5', b or '0.5', bbox)
+          emitted = true
+        end
+      end
+      if not emitted then
+        for _, m in ipairs(corr.CorrectionMasks or {}) do
+          if m.What == 'Mask/Aggregate' then
+            local sx, sy, cnt, minx, miny, maxx, maxy = 0, 0, 0, 1, 1, 0, 0
+            for _, child in ipairs(m.Masks or {}) do
+              for _, dab in ipairs(child.Dabs or {}) do
+                local dx, dy = tostring(dab):match('^d%s*([%d%.%-]+)%s*([%d%.%-]+)$')
+                if dx then
+                  dx, dy = tonumber(dx), tonumber(dy)
+                  if dx >= 0 and dx <= 1 and dy >= 0 and dy <= 1 then
+                    sx, sy, cnt = sx + dx, sy + dy, cnt + 1
+                    if dx < minx then minx = dx end
+                    if dy < miny then miny = dy end
+                    if dx > maxx then maxx = dx end
+                    if dy > maxy then maxy = dy end
+                  end
+                end
+              end
+            end
+            if cnt > 0 then
+              local bbox = string.format('%.4f,%.4f,%.4f,%.4f', minx, miny, maxx, maxy)
+              out[#out + 1] = string.format('%.6f %.6f %s', sx / cnt, sy / cnt, bbox)
+              emitted = true
+            end
+          end
         end
       end
     end
@@ -381,6 +412,201 @@ function M.writeHints(catalog, ref, photos)
   end
   if missing > 0 then
     head = head .. ('\nMISSING COORDINATES: %d photo(s)'):format(missing)
+  end
+  return head .. ('\n\n%s\n\nlog: %s'):format(txt, M.OUT)
+end
+
+-- ------------------------------------------------------------------ brush mode
+-- paint.txt: <photo>#<k> then strokes as "r <radius>" + "d <x> <y>".
+-- Written by masks_to_dabs.py from the SAM masks. A brush mask is pure geometry:
+-- Lightroom renders it deterministically, no AI re-detection.
+function M.readPaint()
+  local path = LrPathUtils.child(_PLUGIN.path, 'paint.txt')
+  local fh = io.open(path, 'r')
+  if not fh then return nil end
+  local byLeaf, byBase, entries = {}, {}, 0
+  local cur = nil
+  for line in fh:lines() do
+    line = line:gsub('^%s+', ''):gsub('%s+$', '')
+    if line ~= '' and line:sub(1, 1) ~= '#' then
+      local name, k = line:match('^(%S+)#(%d+)')
+      if name then
+        k = tonumber(k)
+        cur = {}
+        byLeaf[name] = byLeaf[name] or {}
+        byLeaf[name][k] = cur
+        local base = name:gsub('%.[^%.]+$', '')
+        byBase[base] = byBase[base] or {}
+        byBase[base][k] = cur
+        entries = entries + 1
+      else
+        local r = line:match('^r%s+([%d%.%-]+)')
+        if r and cur then
+          cur[#cur + 1] = { r = tonumber(r), dabs = {} }
+        else
+          local x, y = line:match('^d%s+([%d%.%-]+)%s+([%d%.%-]+)')
+          local last = cur and cur[#cur]
+          if x and last then
+            last.dabs[#last.dabs + 1] = string.format('d %.6f %.6f', tonumber(x), tonumber(y))
+          end
+        end
+      end
+    end
+  end
+  fh:close()
+  return { byLeaf = byLeaf, byBase = byBase, entries = entries }
+end
+
+local function _hex4() return string.format('%04x', math.random(0, 0xffff)) end
+local function _newMaskId()
+  return string.format('%s%s-%s-%s-%s-%s%s%s', _hex4(), _hex4(), _hex4(), _hex4(), _hex4(), _hex4(), _hex4(), _hex4())
+end
+local function _newSyncId()
+  local t = {}
+  for i = 1, 8 do t[i] = _hex4() end
+  return table.concat(t):upper()
+end
+
+-- One Mask/Aggregate holding every stroke as a Mask/Paint child (Lightroom's own
+-- layout: Aggregate -> Masks -> Paint -> Dabs).
+local function _paintGroup(strokes, label)
+  local items = {}
+  for _, s in ipairs(strokes) do
+    local dabs = {}
+    for _, d in ipairs(s.dabs) do dabs[#dabs + 1] = d end
+    items[#items + 1] = {
+      What = 'Mask/Paint',
+      MaskActive = true,
+      MaskBlendMode = 0,
+      MaskID = _newMaskId(),
+      MaskInverted = false,
+      MaskSyncID = _newSyncId(),
+      MaskValue = 1,
+      Radius = s.r,
+      Flow = 1,
+      CenterWeight = 0.9,
+      Dabs = dabs,
+    }
+  end
+  return {
+    What = 'Mask/Aggregate',
+    MaskActive = true,
+    MaskName = label,
+    MaskBlendMode = 0,
+    MaskInverted = false,
+    MaskSyncID = _newSyncId(),
+    MaskValue = 1,
+    MaskID = _newMaskId(),
+    Masks = items,
+  }
+end
+
+-- Replace each object-bearing correction's components with SAM-shaped brush
+-- geometry. A correction that had N object components gets the strokes of all
+-- N subjects merged into one Aggregate. Correction-level settings are untouched.
+function M.writePaint(catalog, ref, photos)
+  local paint = M.readPaint()
+  if not paint then return nil end
+  local refGroups = ref:getDevelopSettings().MaskGroupBasedCorrections
+  if not refGroups then return 'Reference frame has no mask.' end
+
+  local refObjs = {}
+  for ci, corr in ipairs(refGroups) do
+    local hasImage = false
+    for _, m in ipairs(corr.CorrectionMasks or {}) do
+      if m.What == 'Mask/Image' and tonumber(m.MaskSubType) == 0 then
+        hasImage = true
+        refObjs[#refObjs + 1] = { k = #refObjs + 1, ci = ci }
+      end
+    end
+    if not hasImage then
+      for _, m in ipairs(corr.CorrectionMasks or {}) do
+        if m.What == 'Mask/Aggregate' then
+          refObjs[#refObjs + 1] = { k = #refObjs + 1, ci = ci }
+        end
+      end
+    end
+  end
+
+  local lines, applied, missing, total = {}, 0, 0, 0
+  for _, photo in ipairs(photos) do
+    local leaf = LrPathUtils.leafName(photo:getRawMetadata('path'))
+    local base = LrPathUtils.removeExtension(leaf)
+    local perObj = paint.byLeaf[leaf] or paint.byBase[base]
+    if photo ~= ref then total = total + 1 end
+    if photo == ref then
+      lines[#lines + 1] = ('%s  [reference frame, kept]'):format(leaf)
+    elseif not perObj then
+      missing = missing + 1
+      lines[#lines + 1] = ('%s  skipped: no paint data'):format(leaf)
+    else
+      local groups = deepcopy(refGroups)
+      local done, nStrokes, nDabs = 0, 0, 0
+      for ci, corr in ipairs(groups) do
+        local strokes = {}
+        for _, o in ipairs(refObjs) do
+          if o.ci == ci and perObj[o.k] then
+            for _, s in ipairs(perObj[o.k]) do strokes[#strokes + 1] = s end
+          end
+        end
+        if #strokes > 0 then
+          corr.CorrectionMasks = { _paintGroup(strokes, ('画笔 %d'):format(ci)) }
+          corr.InputDigest = nil
+          corr.LocalInputDigest = nil
+          local d1 = strokes[1].dabs[1]
+          if d1 then
+            local ax, ay = d1:match('^d%s+([%d%.%-]+)%s+([%d%.%-]+)')
+            if ax then
+              corr.CorrectionReferenceX = tonumber(ax)
+              corr.CorrectionReferenceY = tonumber(ay)
+            end
+          end
+          done = done + 1
+          for _, s in ipairs(strokes) do
+            nStrokes = nStrokes + 1
+            nDabs = nDabs + #s.dabs
+          end
+        end
+      end
+
+      if done == 0 then
+        missing = missing + 1
+        lines[#lines + 1] = ('%s  skipped: no strokes'):format(leaf)
+      else
+        local wok, werr = LrTasks.pcall(function()
+          catalog:withWriteAccessDo('MaskHint paint', function()
+            photo:applyDevelopSettings({ MaskGroupBasedCorrections = groups }, 'MaskHint paint', true)
+          end, { timeout = 300 })
+        end)
+        if wok then
+          applied = applied + 1
+          lines[#lines + 1] = ('%s  -> %d groups, %d strokes, %d dabs'):format(leaf, done, nStrokes, nDabs)
+          M.log(('wrote paint %s groups=%d strokes=%d dabs=%d'):format(leaf, done, nStrokes, nDabs))
+        else
+          lines[#lines + 1] = ('%s  FAILED: %s'):format(leaf, tostring(werr))
+          M.log('FAILED paint ' .. tostring(werr))
+        end
+      end
+    end
+  end
+
+  local aiNote = 'AI update: not run'
+  if applied > 0 then
+    local aok, aerr = LrTasks.pcall(function()
+      catalog:withWriteAccessDo('MaskHint paint refresh', function()
+        catalog:updateAISettings()
+      end, { timeout = 900 })
+    end)
+    aiNote = 'paint refresh: ' .. (aok and 'ok' or ('FAILED: ' .. tostring(aerr)))
+  end
+
+  local txt = table.concat(lines, '\n')
+  local fh = io.open(M.OUT, 'wb')
+  if fh then fh:write(txt .. '\n') fh:close() end
+
+  local head = ('brush mode: applied %d of %d targets\n%s'):format(applied, total, aiNote)
+  if missing > 0 then
+    head = head .. ('\nMISSING PAINT: %d photo(s)'):format(missing)
   end
   return head .. ('\n\n%s\n\nlog: %s'):format(txt, M.OUT)
 end

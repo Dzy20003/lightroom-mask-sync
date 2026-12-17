@@ -12,3 +12,4 @@ lr-mask-pilot.lrplugin/hints.report.json
 __pycache__/
 *.pyc
 *.log
+lr-mask-pilot.lrplugin/paint.txt
