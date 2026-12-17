@@ -4,6 +4,7 @@ local LrApplication = import 'LrApplication'
 local LrDialogs = import 'LrDialogs'
 local LrPathUtils = import 'LrPathUtils'
 local LrTasks = import 'LrTasks'
+local LrProgressScope = import 'LrProgressScope'
 local BREAD = 'C:\\Users\\28013\\AppData\\Local\\Temp\\lrmask_oneclick.txt'
 local function bread(s)
   local f = io.open(BREAD, 'ab')
@@ -16,6 +17,10 @@ local coreOk, coreOrErr = LrTasks.pcall(function()
 end)
 bread('core.lua load: ' .. tostring(coreOk) .. ' ' .. tostring(coreOrErr))
 local core = coreOk and coreOrErr or nil
+
+-- Mode selected by the wrapper menu files: 'auto' (蒙版同步) | 'one_mask' | 'multi_mask'.
+local SYNC_MODE = _G.LRMASK_SYNC_MODE or 'auto'
+_G.LRMASK_SYNC_MODE = nil
 
 local PY = 'C:\\lrmask\\.venv\\Scripts\\python.exe'
 local TRACK = 'C:\\lrmask\\track_frames.py'
@@ -37,6 +42,21 @@ LrTasks.startAsyncTask(function()
       'core.lua failed to load:\n' .. tostring(coreOrErr) .. '\n\nsaved by ML', 'critical')
     return
   end
+  -- Lightroom's own top-left progress bar: a short bar right away so the user
+  -- knows the plug-in is running; core bumps it to 3/4 before updateAISettings
+  -- and to 1 when the AI update is done.
+  local progress = nil
+  if LrProgressScope then
+    local okScope, scope = LrTasks.pcall(function()
+      return LrProgressScope { title = '蒙版同步' }
+    end)
+    if okScope and scope then
+      progress = scope
+      LrTasks.pcall(function() progress:setPortionComplete(0.02) end)
+    end
+  end
+  core.PROGRESS = progress
+
   local ok, res = LrTasks.pcall(function()
     local catalog = LrApplication.activeCatalog()
     local ref = catalog:getTargetPhoto()
@@ -85,19 +105,48 @@ LrTasks.startAsyncTask(function()
         :format(tostring(code), secs, status, core.LOG)
     end
 
-    -- 3) write: brush mode when the tracker produced masks, else object mode
+    -- 3) write.
+    --    The two multi-object menus call writeObjectSync directly; 蒙版同步 lets
+    --    writeObjectSync decide on its own: single subject -> old workflow (nil,
+    --    falls through below), multi subject -> mirror the reference grouping.
     local paint = core.readPaint and core.readPaint() or nil
     local summary, mode
-    if paint and paint.entries > 0 then
-      mode = 'brush (SAM shape)'
-      summary = core.writePaint(catalog, ref, photos) or core.writeHints(catalog, ref, photos)
-    else
-      mode = 'object (ReferencePoint)'
-      summary = core.writeHints(catalog, ref, photos)
+    local wantSync = SYNC_MODE == 'one_mask' or SYNC_MODE == 'multi_mask'
+    if core.writeObjectSync and (wantSync or SYNC_MODE == 'auto') then
+      local s = core.writeObjectSync(catalog, ref, photos, SYNC_MODE)
+      if s then
+        summary = s
+        if wantSync then
+          mode = (SYNC_MODE == 'one_mask') and 'multi-object sync (one mask)' or 'multi-object sync (per-object mask)'
+        else
+          mode = 'multi-object sync (mirror reference)'
+        end
+      elseif wantSync then
+        return '参考帧没有对象识别蒙版（Mask/Image），无法执行这个多对象同步。'
+      end
+    end
+    if not summary then
+      if paint and paint.entries > 0 then
+        mode = 'object seed (SAM shape)'
+        summary = core.writeSeeds and core.writeSeeds(catalog, ref, photos)
+        if not summary or summary:match('applied 0 of %d+ targets') then
+          mode = 'brush (SAM shape)'
+          summary = core.writePaint(catalog, ref, photos) or summary
+        end
+      else
+        mode = 'object (ReferencePoint)'
+        summary = core.writeHints(catalog, ref, photos)
+      end
     end
     return ('frames: %d/%d   tracking: %.1fs   mode: %s\n\n%s\n\n%s')
       :format(done, want, secs, mode, status, summary)
   end)
+
+  if progress then
+    LrTasks.pcall(function() progress:setPortionComplete(1) end)
+    LrTasks.pcall(function() progress:done() end)
+  end
+  core.PROGRESS = nil
 
   if ok then
     LrDialogs.message('MaskHint Pilot', res, 'info')

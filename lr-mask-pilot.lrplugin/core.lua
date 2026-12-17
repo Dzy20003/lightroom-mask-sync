@@ -6,6 +6,13 @@ local LrTasks = import 'LrTasks'
 
 local M = {}
 
+-- Progress scope, created by OneClick.lua. No-op when absent.
+M.PROGRESS = nil
+local function _progress(v)
+  local p = M.PROGRESS
+  if p then pcall(function() p:setPortionComplete(v) end) end
+end
+
 M.FRAMES = 'C:\\Users\\28013\\AppData\\Local\\Temp\\lrmask_frames'
 M.LOG = 'C:\\Users\\28013\\AppData\\Local\\Temp\\lrmask.log'
 M.OUT = 'C:\\Users\\28013\\AppData\\Local\\Temp\\lrmask_write.txt'
@@ -63,6 +70,94 @@ local function parseHints()
   return hints
 end
 M.parseHints = parseHints
+
+-- ------------------------------------------------------------ crop geometry
+-- Lightroom stores mask coordinates normalized to the ORIGINAL (uncropped)
+-- image, while the exported frames the tracker sees are the CROPPED view.
+-- Crop fields follow the model validated in Auto-Align against 93 LR crops:
+--   X=(R-L)/2*W, Y=(B-T)/2*H, p=X c+Y s, q=-X s+Y c
+-- The displayed crop is 2p x 2q centred at ((L+R)/2*W,(T+B)/2*H) and a point
+-- on the display maps to source pixels as centre + R(angle)*(point - (p,q)).
+
+local function _dimsOf(photo)
+  local d = photo and photo.getRawMetadata and photo:getRawMetadata('dimensions') or nil
+  if type(d) == 'table' then
+    local w, h = tonumber(d.width), tonumber(d.height)
+    if not (w and h) then w, h = tonumber(d[1]), tonumber(d[2]) end
+    if w and h and w > 0 and h > 0 then return w, h end
+  elseif type(d) == 'string' then
+    local w, h = d:match('(%d+)%s*[xX]%s*(%d+)')
+    if w then return tonumber(w), tonumber(h) end
+  end
+  return nil
+end
+
+local function _cropGeom(ds, W, H)
+  if type(ds) ~= 'table' or not W or not H then return nil end
+  local L, T = tonumber(ds.CropLeft), tonumber(ds.CropTop)
+  local R, B = tonumber(ds.CropRight), tonumber(ds.CropBottom)
+  if not (L and T and R and B) then return nil end
+  if not (R > L and B > T) then return nil end
+  local A = tonumber(ds.CropAngle or 0) or 0
+  if math.abs(L) < 1e-9 and math.abs(T) < 1e-9
+     and math.abs(R - 1) < 1e-9 and math.abs(B - 1) < 1e-9
+     and math.abs(A) < 1e-9 then
+    return nil  -- full frame: not cropped
+  end
+  local th = math.rad(A)
+  local c, s = math.cos(th), math.sin(th)
+  local X = (R - L) / 2 * W
+  local Y = (B - T) / 2 * H
+  local p = X * c + Y * s
+  local q = -X * s + Y * c
+  if not (p > 0 and q > 0) then return nil end
+  return { W = W, H = H, cx = (L + R) / 2 * W, cy = (T + B) / 2 * H,
+           p = p, q = q, c = c, s = s }
+end
+
+local function _cropOf(photo)
+  -- LrTasks.pcall, NOT the Lua pcall: inside Lightroom's plug-in sandbox a bare
+  -- pcall around photo:getDevelopSettings() fails, which silently returned nil
+  -- and skipped the crop conversion for every photo.
+  local ok, ds = LrTasks.pcall(function() return photo:getDevelopSettings() end)
+  if not ok or type(ds) ~= 'table' then return nil end
+  local W, H = _dimsOf(photo)
+  return _cropGeom(ds, W, H)
+end
+
+-- original-image normalized -> displayed (cropped) normalized
+local function _toDisplay(g, x, y)
+  if not g then return x, y end
+  local px, py = x * g.W - g.cx, y * g.H - g.cy
+  local dx = px * g.c + py * g.s
+  local dy = -px * g.s + py * g.c
+  return (dx + g.p) / (2 * g.p), (dy + g.q) / (2 * g.q)
+end
+
+-- displayed (cropped) normalized -> original-image normalized
+local function _fromDisplay(g, u, v)
+  if not g then return u, v end
+  local dx = u * 2 * g.p - g.p
+  local dy = v * 2 * g.q - g.q
+  local px = g.cx + dx * g.c - dy * g.s
+  local py = g.cy + dx * g.s + dy * g.c
+  return px / g.W, py / g.H
+end
+
+local function _convertStrokes(strokes, g)
+  if not g or type(strokes) ~= 'table' then return strokes end
+  for _, s in ipairs(strokes) do
+    for i, d in ipairs(s.dabs or {}) do
+      local x, y = tostring(d):match('^d%s+([%d%.%-]+)%s+([%d%.%-]+)')
+      if x then
+        local nx, ny = _fromDisplay(g, tonumber(x), tonumber(y))
+        s.dabs[i] = string.format('d %.6f %.6f', nx, ny)
+      end
+    end
+  end
+  return strokes
+end
+
 
 -- Shift every "cmd x y" entry of a Dabs list. "r 0.021313" (radius) has one number.
 local function shiftDabs(dabs, dx, dy)
@@ -176,7 +271,9 @@ function M.exportFrames(catalog, photos)
   local refNote = 'refpoint.txt: target photo has no object mask'
   if ref then
     local pname = tostring(ref:getFormattedMetadata('fileName'))
-    local groups = ref:getDevelopSettings().MaskGroupBasedCorrections
+    local refDS = ref:getDevelopSettings()
+    local groups = refDS.MaskGroupBasedCorrections
+    local refGeo = _cropGeom(refDS, _dimsOf(ref))
     local out = { pname }
     for _, corr in ipairs(groups or {}) do
       -- Object components first; a correction with no object component may still
@@ -204,8 +301,14 @@ function M.exportFrames(catalog, photos)
             end
           end
           local bbox = ''
-          if maxx > 0 then bbox = string.format('%.4f,%.4f,%.4f,%.4f', minx, miny, maxx, maxy) end
-          out[#out + 1] = string.format('%s %s %s', a or '0.5', b or '0.5', bbox)
+          if maxx > 0 then
+            local bx1, by1 = _toDisplay(refGeo, minx, miny)
+            local bx2, by2 = _toDisplay(refGeo, maxx, maxy)
+            bbox = string.format('%.4f,%.4f,%.4f,%.4f',
+              math.min(bx1, bx2), math.min(by1, by2), math.max(bx1, bx2), math.max(by1, by2))
+          end
+          local ptx, pty = _toDisplay(refGeo, tonumber(a) or 0.5, tonumber(b) or 0.5)
+          out[#out + 1] = string.format('%.6f %.6f %s', ptx, pty, bbox)
           emitted = true
         end
       end
@@ -229,8 +332,12 @@ function M.exportFrames(catalog, photos)
               end
             end
             if cnt > 0 then
-              local bbox = string.format('%.4f,%.4f,%.4f,%.4f', minx, miny, maxx, maxy)
-              out[#out + 1] = string.format('%.6f %.6f %s', sx / cnt, sy / cnt, bbox)
+              local bx1, by1 = _toDisplay(refGeo, minx, miny)
+              local bx2, by2 = _toDisplay(refGeo, maxx, maxy)
+              local bbox = string.format('%.4f,%.4f,%.4f,%.4f',
+                math.min(bx1, bx2), math.min(by1, by2), math.max(bx1, bx2), math.max(by1, by2))
+              local ptx, pty = _toDisplay(refGeo, sx / cnt, sy / cnt)
+              out[#out + 1] = string.format('%.6f %.6f %s', ptx, pty, bbox)
               emitted = true
             end
           end
@@ -245,7 +352,8 @@ function M.exportFrames(catalog, photos)
         end
         local rx, ry = tonumber(corr.CorrectionReferenceX), tonumber(corr.CorrectionReferenceY)
         if hasAgg and rx and ry then
-          out[#out + 1] = string.format('%.6f %.6f ', rx, ry)
+          local ptx, pty = _toDisplay(refGeo, rx, ry)
+          out[#out + 1] = string.format('%.6f %.6f ', ptx, pty)
           emitted = true
         end
       end
@@ -291,6 +399,14 @@ function M.writeHints(catalog, ref, photos)
     local leaf = LrPathUtils.leafName(photo:getRawMetadata('path'))
     local base = LrPathUtils.removeExtension(leaf)
     local perObj = hints.byLeaf[leaf] or hints.byBase[base]
+    if perObj and photo ~= ref then
+      local g = _cropOf(photo)
+      if g then
+        for _, h in pairs(perObj) do
+          if h[1] and h[2] then h[1], h[2] = _fromDisplay(g, h[1], h[2]) end
+        end
+      end
+    end
 
     if photo ~= ref then total = total + 1 end
     if photo == ref then
@@ -389,11 +505,13 @@ function M.writeHints(catalog, ref, photos)
   local aiNote = 'AI update: not run'
   if applied > 0 then
     local t0 = os.clock()
+    _progress(0.75)
     local aok, aerr = LrTasks.pcall(function()
       catalog:withWriteAccessDo('MaskHint update AI', function()
         catalog:updateAISettings()
       end, { timeout = 900 })
     end)
+    _progress(1)
     local secs = os.clock() - t0
     local computed, pending = 0, 0
     for _, photo in ipairs(photos) do
@@ -546,6 +664,10 @@ function M.writePaint(catalog, ref, photos)
     local leaf = LrPathUtils.leafName(photo:getRawMetadata('path'))
     local base = LrPathUtils.removeExtension(leaf)
     local perObj = paint.byLeaf[leaf] or paint.byBase[base]
+    if perObj and photo ~= ref then
+      local g = _cropOf(photo)
+      if g then for _, strokes in pairs(perObj) do _convertStrokes(strokes, g) end end
+    end
     if photo ~= ref then total = total + 1 end
     if photo == ref then
       lines[#lines + 1] = ('%s  [reference frame, kept]'):format(leaf)
@@ -605,11 +727,13 @@ function M.writePaint(catalog, ref, photos)
 
   local aiNote = 'AI update: not run'
   if applied > 0 then
+    _progress(0.75)
     local aok, aerr = LrTasks.pcall(function()
       catalog:withWriteAccessDo('MaskHint paint refresh', function()
         catalog:updateAISettings()
       end, { timeout = 900 })
     end)
+    _progress(1)
     aiNote = 'paint refresh: ' .. (aok and 'ok' or ('FAILED: ' .. tostring(aerr)))
   end
 
@@ -623,5 +747,470 @@ function M.writePaint(catalog, ref, photos)
   end
   return head .. ('\n\n%s\n\nlog: %s'):format(txt, M.OUT)
 end
+
+-- --------------------------------------------------- object seed mode (v0.7.0)
+-- The SAM selection is stored where Lightroom keeps the seed of its own object
+-- mask: the Gesture brush of the Mask/Image component. The component stays
+-- Mask/Image (MaskSubType 0) so LR re-runs object recognition on it and the user
+-- can keep editing it as an object mask; only the seed shape comes from SAM.
+
+local function _photoDims(photo)
+  local d = photo and photo.getRawMetadata and photo:getRawMetadata('dimensions') or nil
+  if type(d) == 'table' then
+    local w, h = tonumber(d.width), tonumber(d.height)
+    if not (w and h) then w, h = tonumber(d[1]), tonumber(d[2]) end
+    if w and h and w > 0 and h > 0 then return w, h end
+  elseif type(d) == 'string' then
+    local w, h = d:match('(%d+)%s*[xX]%s*(%d+)')
+    if w then return tonumber(w), tonumber(h) end
+  end
+  return nil
+end
+
+local function _seedGesture(strokes, base)
+  local dabs = {}
+  for _, s in ipairs(strokes) do
+    dabs[#dabs + 1] = string.format('r %.6f', s.r)
+    for _, d in ipairs(s.dabs) do dabs[#dabs + 1] = d end
+  end
+  local g = {
+    What = 'Mask/Paint',
+    BrushGestureInterpretation = 0,
+    CenterWeight = 0,
+    Flow = 1,
+    MaskActive = true,
+    MaskBlendMode = 0,
+    MaskInverted = false,
+    MaskValue = 1,
+    Radius = 0,
+    MaskID = _newMaskId(),
+    MaskSyncID = _newSyncId(),
+    Dabs = dabs,
+  }
+  if type(base) == 'table' then
+    g.MaskID = base.MaskID or g.MaskID
+    g.MaskSyncID = base.MaskSyncID or g.MaskSyncID
+    if base.CenterWeight ~= nil then g.CenterWeight = base.CenterWeight end
+    if base.BrushGestureInterpretation ~= nil then
+      g.BrushGestureInterpretation = base.BrushGestureInterpretation
+    end
+  end
+  return g
+end
+
+local function _seedPoint(strokes)
+  for _, s in ipairs(strokes) do
+    for _, d in ipairs(s.dabs) do
+      local x, y = tostring(d):match('^d%s+([%d%.%-]+)%s+([%d%.%-]+)')
+      if x then return tonumber(x), tonumber(y) end
+    end
+  end
+end
+
+-- Write the SAM shape as the seed gesture of LR's object masks, then let LR
+-- recompute them. Falls back to nil when there is no paint data (caller keeps
+-- the brush mode / point mode paths).
+function M.writeSeeds(catalog, ref, photos)
+  local paint = M.readPaint()
+  if not paint or paint.entries == 0 then return nil end
+  local hints = parseHints()
+  local refGroups = ref:getDevelopSettings().MaskGroupBasedCorrections
+  if not refGroups then return 'Reference frame has no mask.' end
+
+  -- Subject order must match paint.txt (see exportFrames): the object components
+  -- of a correction, or the correction's aggregate when it has no object component.
+  local refObjs, tmpl = {}, nil
+  for ci, corr in ipairs(refGroups) do
+    local anyObj, anyAgg = false, false
+    for mi, m in ipairs(corr.CorrectionMasks or {}) do
+      if m.What == 'Mask/Image' and tonumber(m.MaskSubType) == 0 then
+        refObjs[#refObjs + 1] = { k = #refObjs + 1, ci = ci, mi = mi }
+        anyObj = true
+        if not tmpl then tmpl = m end
+      elseif m.What == 'Mask/Aggregate' then
+        anyAgg = true
+      end
+    end
+    if not anyObj then
+      if anyAgg then
+        refObjs[#refObjs + 1] = { k = #refObjs + 1, ci = ci }
+      elseif tonumber(corr.CorrectionReferenceX) then
+        refObjs[#refObjs + 1] = { k = #refObjs + 1, ci = ci }
+      end
+    end
+  end
+
+  local lines, applied, missing, total = {}, 0, 0, 0
+  for _, photo in ipairs(photos) do
+    local leaf = LrPathUtils.leafName(photo:getRawMetadata('path'))
+    local base = LrPathUtils.removeExtension(leaf)
+    local perObj = paint.byLeaf[leaf] or paint.byBase[base]
+    local geo = _cropOf(photo)
+    if perObj and geo then for _, strokes in pairs(perObj) do _convertStrokes(strokes, geo) end end
+    local hObj = hints and (hints.byLeaf[leaf] or hints.byBase[base]) or nil
+    if hObj and geo then
+      for _, h in pairs(hObj) do
+        if h[1] and h[2] then h[1], h[2] = _fromDisplay(geo, h[1], h[2]) end
+      end
+    end
+    if photo ~= ref then total = total + 1 end
+    if not perObj then
+      missing = missing + 1
+      lines[#lines + 1] = ('%s  skipped: no paint data'):format(leaf)
+    else
+      local W, H = _photoDims(photo)
+      local groups = deepcopy(refGroups)
+      local done, nDabs = 0, 0
+      for ci, corr in ipairs(groups) do
+        local subs = {}
+        for _, o in ipairs(refObjs) do
+          if o.ci == ci and perObj[o.k] and #perObj[o.k] > 0 then
+            subs[#subs + 1] = { o = o, strokes = perObj[o.k] }
+          end
+        end
+        if #subs > 0 then
+          local anyObj = false
+          for _, m in ipairs(corr.CorrectionMasks or {}) do
+            if m.What == 'Mask/Image' and tonumber(m.MaskSubType) == 0 then anyObj = true end
+          end
+          if anyObj then
+            -- replace the seed of every object component we have a shape for
+            for _, sub in ipairs(subs) do
+              local m = corr.CorrectionMasks[sub.o.mi]
+              if m then
+                m.Gesture = { _seedGesture(sub.strokes, m.Gesture and m.Gesture[1]) }
+                local x, y = nil, nil
+                local h = hObj and hObj[sub.o.k]
+                if h and h[1] then x, y = h[1], h[2] end
+                if not x then x, y = _seedPoint(sub.strokes) end
+                if x then m.ReferencePoint = string.format('%.6f %.6f', x, y) end
+                m.Origin = nil
+                m.MaskDigest, m.InputDigest, m.LocalInputDigest = nil, nil, nil
+                m.MaskActive = true
+                done = done + 1
+                for _, s in ipairs(sub.strokes) do nDabs = nDabs + #s.dabs end
+              end
+            end
+          else
+            -- brush-only correction: synthesize object components (one per subject)
+            local newMasks = {}
+            for _, sub in ipairs(subs) do
+              local x, y = nil, nil
+              local h = hObj and hObj[sub.o.k]
+              if h and h[1] then x, y = h[1], h[2] end
+              if not x then x, y = _seedPoint(sub.strokes) end
+              local m = {
+                What = 'Mask/Image',
+                MaskActive = true,
+                MaskBlendMode = 0,
+                MaskInverted = false,
+                MaskName = ('对象 %d'):format(sub.o.k),
+                MaskSubType = 0,
+                MaskValue = 1,
+                MaskVersion = 1,
+                ModelVersion = 234881976,
+                MaskID = _newMaskId(),
+                MaskSyncID = _newSyncId(),
+                Gesture = { _seedGesture(sub.strokes) },
+                ReferencePoint = string.format('%.6f %.6f', x or 0.5, y or 0.5),
+              }
+              if tmpl and tmpl.FullMaskSize then m.FullMaskSize = tmpl.FullMaskSize end
+              if tmpl and tmpl.WholeImageArea then m.WholeImageArea = tmpl.WholeImageArea end
+              if not m.FullMaskSize and W and H then
+                m.FullMaskSize = ('%d,%d'):format(W, H)
+                m.WholeImageArea = ('0/1,0/1,%d/1,%d/1'):format(H, W)
+              end
+              newMasks[#newMasks + 1] = m
+              done = done + 1
+              for _, s in ipairs(sub.strokes) do nDabs = nDabs + #s.dabs end
+            end
+            corr.CorrectionMasks = newMasks
+          end
+          corr.InputDigest, corr.LocalInputDigest = nil, nil
+          local x, y = _seedPoint(subs[1].strokes)
+          if x then corr.CorrectionReferenceX, corr.CorrectionReferenceY = x, y end
+        end
+      end
+
+      if done == 0 then
+        missing = missing + 1
+        lines[#lines + 1] = ('%s  skipped: no object subject'):format(leaf)
+      else
+        local wok, werr = LrTasks.pcall(function()
+          catalog:withWriteAccessDo('MaskHint seed', function()
+            photo:applyDevelopSettings({ MaskGroupBasedCorrections = groups }, 'MaskHint seed', true)
+          end, { timeout = 300 })
+        end)
+        if wok then
+          applied = applied + 1
+          lines[#lines + 1] = ('%s  -> %d object seed(s), %d dabs'):format(leaf, done, nDabs)
+          M.log(('wrote seed %s objects=%d dabs=%d'):format(leaf, done, nDabs))
+        else
+          lines[#lines + 1] = ('%s  FAILED: %s'):format(leaf, tostring(werr))
+          M.log('FAILED seed ' .. tostring(werr))
+        end
+      end
+    end
+  end
+
+  local aiNote = 'AI update: not run'
+  if applied > 0 then
+    local t0 = os.clock()
+    _progress(0.75)
+    local aok, aerr = LrTasks.pcall(function()
+      catalog:withWriteAccessDo('MaskHint seed update AI', function()
+        catalog:updateAISettings()
+      end, { timeout = 900 })
+    end)
+    _progress(1)
+    local secs = os.clock() - t0
+    local computed, pending = 0, 0
+    for _, photo in ipairs(photos) do
+      local done, cnt = 0, 0
+      for _, corr in ipairs(photo:getDevelopSettings().MaskGroupBasedCorrections or {}) do
+        for _, m in ipairs(corr.CorrectionMasks or {}) do
+          cnt = cnt + 1
+          if m.MaskDigest then done = done + 1 end
+        end
+      end
+      if cnt > 0 and done == cnt then computed = computed + 1 else pending = pending + 1 end
+    end
+    aiNote = ('AI update: %s in %.1fs | computed %d, pending %d'):format(
+      aok and 'ok' or ('FAILED: ' .. tostring(aerr)), secs, computed, pending)
+    M.log(aiNote)
+  end
+
+  local txt = table.concat(lines, '\n')
+  local fh = io.open(M.OUT, 'wb')
+  if fh then fh:write(txt .. '\n') fh:close() end
+
+  local head = ('object seed mode: applied %d of %d targets\n%s'):format(applied, total, aiNote)
+  if missing > 0 then
+    head = head .. ('\nMISSING SEEDS: %d photo(s)'):format(missing)
+  end
+  return head .. ('\n\n%s\n\nlog: %s'):format(txt, M.OUT)
+end
+
+-- ------------------------------------------------ multi-object sync (v0.8.0)
+-- mode: 'auto'       mirror the reference's grouping exactly (only object masks)
+--       'one_mask'   every subject inside ONE correction (one mask, N objects)
+--       'multi_mask' one correction per subject
+-- Only object-recognition components (Mask/Image, MaskSubType 0) are used.
+-- A target photo's OTHER corrections (gradients, brushes, ...) are left as they
+-- already are on that photo; they are never copied from the reference.
+
+local function _seedFromSource(comp, subj, strokes, h)
+  if strokes and #strokes > 0 then
+    comp.Gesture = { _seedGesture(strokes, comp.Gesture and comp.Gesture[1]) }
+    -- ReferencePoint must be an INTERIOR point (the tracker's distance-transform
+    -- peak, hints.txt); a boundary dab makes LR's object detection latch onto a
+    -- neighbouring branch / background patch instead of the subject.
+    local x, y = nil, nil
+    if h and h[1] and h[2] then x, y = h[1], h[2] end
+    if not x then x, y = _seedPoint(strokes) end
+    if x then comp.ReferencePoint = string.format('%.6f %.6f', x, y) end
+    comp.Origin = nil
+    comp.MaskActive = true
+    comp.MaskDigest, comp.InputDigest, comp.LocalInputDigest = nil, nil, nil
+    local nd = 0
+    for _, s in ipairs(strokes) do nd = nd + #s.dabs end
+    return 'seed', nd, x, y
+  end
+  if h and h[1] and h[2] then
+    local x, y = h[1], h[2]
+    if x > 0 and x < 1 and y > 0 and y < 1 then
+      local dx, dy = x - subj.x, y - subj.y
+      comp.ReferencePoint = string.format('%.6f %.6f', x, y)
+      comp.Origin = nil
+      shiftGesture(comp.Gesture, dx, dy)
+      comp.MaskActive = true
+      comp.MaskDigest, comp.InputDigest, comp.LocalInputDigest = nil, nil, nil
+      return 'hint', 0, x, y
+    end
+  end
+  return nil
+end
+
+function M.writeObjectSync(catalog, ref, photos, mode)
+  local refGroups = ref:getDevelopSettings().MaskGroupBasedCorrections
+  if not refGroups then return nil end
+
+  -- Subjects: object-recognition components only.
+  local subjs, objCis = {}, {}
+  for ci, corr in ipairs(refGroups) do
+    local has = false
+    for mi, m in ipairs(corr.CorrectionMasks or {}) do
+      if m.What == 'Mask/Image' and tonumber(m.MaskSubType) == 0 then
+        has = true
+        local a, b = tostring(m.ReferencePoint or ''):match('([%d%.%-]+)%s+([%d%.%-]+)')
+        subjs[#subjs + 1] = {
+          k = #subjs + 1, ci = ci, mi = mi, comp = m,
+          x = tonumber(a) or 0.5, y = tonumber(b) or 0.5,
+        }
+      end
+    end
+    if has then objCis[#objCis + 1] = ci end
+  end
+  local n = #subjs
+  if n == 0 then return nil end
+  if mode == 'auto' and n == 1 then return nil end
+
+  -- Plans: one plan = one output correction (template + member subjects).
+  local plans = {}
+  if mode == 'one_mask' then
+    local members = {}
+    for _, s in ipairs(subjs) do members[#members + 1] = s end
+    plans[1] = { template = refGroups[objCis[1]], members = members }
+  elseif mode == 'multi_mask' then
+    for _, s in ipairs(subjs) do
+      plans[#plans + 1] = { template = refGroups[s.ci], members = { s } }
+    end
+  else
+    for _, ci in ipairs(objCis) do
+      local members = {}
+      for _, s in ipairs(subjs) do
+        if s.ci == ci then members[#members + 1] = s end
+      end
+      plans[#plans + 1] = { template = refGroups[ci], members = members }
+    end
+  end
+  for pi, plan in ipairs(plans) do
+    plan.corrId = _newMaskId()
+    plan.syncId = _newSyncId()
+    plan.index = pi
+  end
+
+  local paint = M.readPaint()
+  local hints = parseHints()
+  local lines, applied, missing, total = {}, 0, 0, 0
+
+  for _, photo in ipairs(photos) do
+    if photo ~= ref then
+      total = total + 1
+      local leaf = LrPathUtils.leafName(photo:getRawMetadata('path'))
+      local base = LrPathUtils.removeExtension(leaf)
+      local perObj = paint and (paint.byLeaf[leaf] or paint.byBase[base]) or nil
+      local hObj = hints and (hints.byLeaf[leaf] or hints.byBase[base]) or nil
+      local geo = _cropOf(photo)
+      if geo then
+        if perObj then for _, strokes in pairs(perObj) do _convertStrokes(strokes, geo) end end
+        if hObj then
+          for _, h in pairs(hObj) do
+            if h[1] and h[2] then h[1], h[2] = _fromDisplay(geo, h[1], h[2]) end
+          end
+        end
+      end
+
+      -- Keep the target's own non-object corrections untouched.
+      local cur = photo:getDevelopSettings().MaskGroupBasedCorrections or {}
+      local out = {}
+      for _, corr in ipairs(cur) do
+        local hasObj = false
+        for _, m in ipairs(corr.CorrectionMasks or {}) do
+          if m.What == 'Mask/Image' and tonumber(m.MaskSubType) == 0 then hasObj = true end
+        end
+        if not hasObj then out[#out + 1] = deepcopy(corr) end
+      end
+
+      local built, nObj, nDabs, nMissing = 0, 0, 0, 0
+      for _, plan in ipairs(plans) do
+        local corr = deepcopy(plan.template)
+        local masks = {}
+        local firstX, firstY = nil, nil
+        for _, subj in ipairs(plan.members) do
+          local m = deepcopy(subj.comp)
+          local how, nd, x, y = _seedFromSource(m, subj, perObj and perObj[subj.k], hObj and hObj[subj.k])
+          if how then
+            masks[#masks + 1] = m
+            nObj = nObj + 1
+            nDabs = nDabs + (nd or 0)
+            if not firstX and x then firstX, firstY = x, y end
+          else
+            nMissing = nMissing + 1
+          end
+        end
+        if #masks > 0 then
+          corr.CorrectionMasks = masks
+          corr.InputDigest, corr.LocalInputDigest = nil, nil
+          if firstX then
+            corr.CorrectionReferenceX = firstX
+            corr.CorrectionReferenceY = firstY
+          end
+          if mode == 'multi_mask' then
+            corr.CorrectionID = plan.corrId
+            corr.CorrectionSyncID = plan.syncId
+            corr.CorrectionName = ('蒙版 %d'):format(#out + 1)
+          end
+          out[#out + 1] = corr
+          built = built + 1
+        end
+      end
+
+      if built == 0 then
+        missing = missing + 1
+        lines[#lines + 1] = ('%s  skipped: no usable subject data'):format(leaf)
+      else
+        local wok, werr = LrTasks.pcall(function()
+          catalog:withWriteAccessDo('MaskHint objmulti', function()
+            photo:applyDevelopSettings({ MaskGroupBasedCorrections = out }, 'MaskHint objmulti', true)
+          end, { timeout = 300 })
+        end)
+        if wok then
+          applied = applied + 1
+          lines[#lines + 1] = ('%s  -> %d mask(s), %d object(s), %d dabs%s'):format(
+            leaf, built, nObj, nDabs, nMissing > 0 and (' (' .. nMissing .. ' missing)') or '')
+          M.log(('wrote objsync %s mode=%s masks=%d objects=%d dabs=%d'):format(
+            leaf, mode, built, nObj, nDabs))
+        else
+          lines[#lines + 1] = ('%s  FAILED: %s'):format(leaf, tostring(werr))
+          M.log('FAILED objsync ' .. tostring(werr))
+        end
+      end
+    end
+  end
+
+  local aiNote = 'AI update: not run'
+  if applied > 0 then
+    local t0 = os.clock()
+    _progress(0.75)
+    local aok, aerr = LrTasks.pcall(function()
+      catalog:withWriteAccessDo('MaskHint objmulti update AI', function()
+        catalog:updateAISettings()
+      end, { timeout = 900 })
+    end)
+    _progress(1)
+    local secs = os.clock() - t0
+    local computed, pending = 0, 0
+    for _, photo in ipairs(photos) do
+      local done, cnt = 0, 0
+      for _, corr in ipairs(photo:getDevelopSettings().MaskGroupBasedCorrections or {}) do
+        for _, m in ipairs(corr.CorrectionMasks or {}) do
+          cnt = cnt + 1
+          if m.MaskDigest then done = done + 1 end
+        end
+      end
+      if cnt > 0 and done == cnt then computed = computed + 1 else pending = pending + 1 end
+    end
+    aiNote = ('AI update: %s in %.1fs | computed %d, pending %d'):format(
+      aok and 'ok' or ('FAILED: ' .. tostring(aerr)), secs, computed, pending)
+    M.log(aiNote)
+  end
+
+  local txt = table.concat(lines, '\n')
+  local fh = io.open(M.OUT, 'wb')
+  if fh then fh:write(txt .. '\n') fh:close() end
+
+  local head = ('object sync (%s): %d subjects, applied %d of %d targets\n%s'):format(
+    mode, n, applied, total, aiNote)
+  if missing > 0 then
+    head = head .. ('\nMISSING: %d photo(s)'):format(missing)
+  end
+  return head .. ('\n\n%s\n\nlog: %s'):format(txt, M.OUT)
+end
+
+-- exposed for the offline crop-geometry tests
+M._cropGeom = _cropGeom
+M._toDisplay = _toDisplay
+M._fromDisplay = _fromDisplay
 
 return M

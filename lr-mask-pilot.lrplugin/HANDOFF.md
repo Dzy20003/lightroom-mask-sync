@@ -242,3 +242,141 @@ node lr-mask-tools/tests/sim_writehints.js masks.txt
 `BrushTable_<hash> = "…"` 这种编码表（磁盘上 `Adobe_imageDevelopSettings.text` 里看不到 `What = "Mask/Paint"`）。
 SDK 的 `getDevelopSettings()` 仍返回 `Masks` 表，所以下次读取参考帧的种子点不受影响。
 这条只影响用 SQLite 直接读目录文本的调试脚本，别被 `paint=0` 骗了。
+
+## 对象种子模式（v0.7.0）：SAM 选区驱动 LR 对象识别
+
+用户口径：画笔蒙版已经很准，但希望最终仍优先是 LR 的**对象识别蒙版**，把 SAM 选区当作它的依据。
+
+### 结构事实（从 0496 原始蒙版文本与 A 组实测核实）
+
+- LR 的对象组件 `Mask/Image`（MaskSubType=0）里带一个 `Gesture`：里面是一个 `Mask/Paint`，
+  其 `Dabs` 是一段来回涂抹的笔迹（0496 的 对象1 有 483 个 dab、半径 0.0193，覆盖整个物体轮廓）。
+  这就是 LR 对象识别的**种子形状**，旁边还有 `ReferencePoint`、`Origin`、`InputDigest`、
+  `LocalInputDigest`、`MaskDigest`、`ModelVersion` 等。
+- 所以「用 SAM 选区喂对象识别」的落点就是：保留 `Mask/Image` 类型，把 Gesture 的 Dabs
+  换成 SAM 掩膜转换出的笔迹，再清 digest 并 `updateAISettings()` 让 LR 重算。
+
+### 实现
+
+- `core.writeSeeds(catalog, ref, photos)`（core.lua 末尾）：
+  - 读 `paint.txt`（与画笔模式同一份数据，SAM 掩膜 → 笔迹）
+  - 每张照片（**包括参考帧**，不再跳过）深拷贝参考帧的 MaskGroupBasedCorrections
+  - 对每个对象组件（`Mask/Image`, MaskSubType 0）：把 `Gesture` 换成由该主体 SAM 笔迹组成的
+    `Mask/Paint`（保留原 MaskID/MaskSyncID、BrushGestureInterpretation=0、CenterWeight=0，Flow=1，
+    Dabs 里逐笔写 `r <半径>` 再写 `d x y`），`ReferencePoint` 取选区第一个笔点，清 `Origin` 与 digest
+  - 参考帧只有画笔组（Aggregate，没有对象组件）时，**合成** `Mask/Image` 对象组件：带 MaskName="对象 k"、
+    MaskSubType=0、MaskVersion=1、ModelVersion=234881976、FullMaskSize、WholeImageArea（尺寸从
+    `photo:getRawMetadata('dimensions')` 或参考帧对象组件模板取）
+  - correction 级清 `InputDigest`/`LocalInputDigest`，`CorrectionReferenceX/Y` 取种子笔点
+  - `applyDevelopSettings` 一次写完，再单独 `updateAISettings()`，统计 MaskDigest 已算的组件数
+- `OneClick.lua` 模式优先级：有 `paint.txt` → **object seed (SAM shape)**；若写回数 0 或没有 paint
+  数据 → 回退 **brush (SAM shape)** / **object (ReferencePoint)**（画笔与单点路径均保留）。
+
+### 离线与实机验证
+
+- 新增 `lr-mask-tools/tests/sim_writeSeeds.js`（fengari 载入真实 core.lua）：
+  - 用 0496 的两对象蒙版文本 + 合成 paint，断言两个 `Mask/Image` 的 Gesture Dabs 变成 SAM 笔迹
+    （首行 `r 0.01`，dab 数 5/3），ReferencePoint 换成选区首点，digest 清空，MaskSubType 仍 0
+  - 只有 Aggregate 的参考帧 → 两张照片都被合成出 `对象 1` 对象组件
+  - 运行：`node sim_writeSeeds.js masks_0496.txt`
+- 实机（Lightroom Classic 16.0，桌面 A 组 DSC_0037/0038/0040/0043，目标/参考 0040）：
+  - 对话框：`mode: object seed (SAM shape)`、`object seed mode: applied 4 of 3 targets`、
+    `AI update: ok in 4.8s | computed 4, pending 0`
+  - 每张：1 个 object seed，dabs 分别为 528 / 541 / 748 / 773
+  - 目录（Desktop A 副本）里 4 张均为 `What = "Mask/Image"`、`MaskSubType = 0`、MaskDigest 已生成；
+    种子 Dabs 为 SAM 笔迹（如 `r 0.003500` / `d 0.412500 0.359888`）
+  - 修改照片面板：蒙版1 → **对象 1**，右侧是「选择对象 / 羽化 / 边缘」控件，红色叠加覆盖整只鸟
+    （0040、0038、0037、0043 逐张截图确认）
+  - D: 盘原件（用户手绘蒙版）未被触碰
+- 目录里同名照片有两份（D: 原件 + Desktop A 副本）；插件改的是当前选中/目标的那份（Desktop A）
+
+## 多对象同步（v0.8.0）：三个菜单入口 + 两种分组模式
+
+### 菜单
+
+- **蒙版同步**（原入口）：单主体参考帧 → 原来的对象种子 / 画笔 / 对象提示流程；
+  多主体参考帧 → 自动照抄参考帧的分组（多对象同属一个蒙版 / 分属多个蒙版）。
+- **多对象同步（同一蒙版）**：全部对象写进同一个 correction（内含多个 Mask/Image 对象组件）。
+- **多对象同步（多蒙版）**：每个对象一个 correction（每个一个 Mask/Image）。
+- 菜单名里没有短横。包装脚本 `MenuMultiOne.lua` / `MenuMultiEach.lua` 设置全局
+  `_G.LRMASK_SYNC_MODE`（'one_mask' / 'multi_mask'）后 `dofile` OneClick.lua，
+  OneClick 读取后立即清空；默认 'auto'。
+
+### `core.writeObjectSync(catalog, ref, photos, mode)`
+
+- 主体只取参考帧的**对象识别组件**（`Mask/Image`、MaskSubType 0）；别的类型（渐变/画笔）不参与、
+  也不会被复制到目标照片。参考帧只有 1 个主体且 mode='auto' 时返回 nil（OneClick 落到原流程）。
+- 参考帧里没有对象组件 → 返回 nil（显式的两个多对象菜单会提示“参考帧没有对象识别蒙版”）。
+- 目标照片：保留它自己已有的**非对象蒙版**（如 6653/6655/6656 的径向渐变，原样、参数不动）；
+  丢弃它已有的对象蒙版（若有），再按模式重建对象蒙版部分：
+  - `auto`：参考帧里每个含对象组件的 correction → 目标照片同样结构（成员为该 correction 的对象）
+  - `one_mask`：全部主体合并到一个 correction（用第一个含对象组件的 correction 做模板）
+  - `multi_mask`：每个主体一个 correction（用其来源 correction 做模板；CorrectionID/CorrectionSyncID
+    重新生成（每个 plan 一次，跨照片一致），CorrectionName 接着目标已有蒙版数往后排）
+- 每个对象组件的种子：优先用该帧该主体的 SAM 笔迹（paint.txt）写 Gesture + 首点作 ReferencePoint；
+  没有笔迹时退回用 hints.txt 的坐标做位移（shiftGesture + ReferencePoint）；都没有就跳过该主体。
+- 清掉新写对象组件与 correction 级的 digest，最后 `updateAISettings()` 让 LR 重算。
+
+### 离线测试（fengari 载入真实 core.lua）
+
+`lr-mask-tools/tests/sim_writeObjectSync.js`（夹具在 %TEMP%\lrmask_sim：masks_DSC_3223/0116/_DSC6654/_DSC6653.txt）：
+- 3223 / 0116（2 对象在 1 个 correction）auto → 目标 1 个 correction、2 个 Mask/Image，ReferencePoint 来自各自 hint
+- 6654（渐变 + 3 对象）auto → 目标保留自己的渐变（le=0.00775 等原参数不变）+ 1 个含 3 个对象的 correction
+- 6654 one_mask → 1 个含 3 个对象的 correction；multi_mask → 3 个 correction 各 1 个对象（名称 蒙版2/3/4，接在目标已有序号后）
+- 单主体 auto → nil；只有渐变的参考帧 auto/one_mask → nil
+- 其余旧测试（sim_writehints / sim_writepaint / sim_writeSeeds）仍全过
+- Lua 5.1 语法检查（luaparse）所有插件文件 OK
+
+实机测试由用户在 Lightroom 中进行（十张、三组：3223/3224/3226、0116/0117/0118、6653/6654/6655/6656）。
+
+## 裁切坐标换算 + 进度条（v0.9.0）
+
+### 实测事实：蒙版坐标在原图空间
+
+- Lightroom 的蒙版坐标（ReferencePoint、Gesture Dabs、CorrectionReferenceX/Y）归一化到**未裁切的原图**；
+  导出（LrExportSession）的 JPEG 是**裁切后画面**。所以整组裁切后必须双向换算。
+- 验证方法：取带裁切+蒙版的图（IMG_20261130_162229.jpg），把蒙版点按原图坐标画到原图上 →
+  点正好落在主体（天线）上且有点落在绿色裁切框之外，证明存的是原图坐标而不是裁切坐标。
+- 裁切几何模型与 Auto-Align 里经 93 张 LR 裁切样本验证的模型相同（decodeCropFields / encodeCropFields）。
+
+### 换算实现（core.lua 顶部）
+
+- `_dimsOf(photo)`、`_cropGeom(ds,W,H)`、`_cropOf(photo)`、`_toDisplay(g,x,y)`、`_fromDisplay(g,u,v)`、`_convertStrokes(strokes,g)`
+- 公式：X=(R-L)/2·W，Y=(B-T)/2·H，p=X·cos a+Y·sin a，q=−X·sin a+Y·cos a；
+  显示裁切是 2p×2q、中心 ((L+R)/2·W,(T+B)/2·H)、角度 a；
+  原图→显示：dx=(px-cx)c+(py-cy)s，dy=−(px-cx)s+(py-cy)c，u=(dx+p)/2p，v=(dy+q)/2q；反向为逆变换。
+- 裁切为整幅（字段 0,0,1,1 且角度 0）或字段缺失 → 视为未裁切，恒等映射。
+- **exportFrames**：参考帧的 refpoint.txt 坐标 + bbox 由原图坐标转成**参考帧裁切画面**坐标（SAM 提示用在导出帧上）。
+- **writeHints**：目标帧的 hints 由裁切坐标转回原图坐标。
+- **writeSeeds / writePaint / writeObjectSync**：paint.txt 的笔画（及 objectSync 的 hints）先转回原图坐标，
+  再写进 Gesture / ReferencePoint / CorrectionReferenceX/Y。
+- 参考帧自身的 ReferencePoint 本来就是原图坐标，所以与转换后的 hint 相减得到的 delta 一致。
+
+### 进度条
+
+- `OneClick.lua` 开头创建 `LrProgressScope { title = '蒙版同步' }`，立即 `setPortionComplete(0.02)`（一小段）；
+  结束时 `setPortionComplete(1)` + `done()`（无论成功或出错）。
+- `core.PROGRESS = progress`；`_progress(v)` 钩子在四个 `updateAISettings` 块之前设为 0.75、之后设为 1。
+- 不显示任何数字；翻译/字幕 None。若 LrProgressScope 不存在则静默跳过。
+
+### 测试
+
+- 新增 `tests/sim_crop.js`：无裁切→nil；直边裁切的角点/中心映射；带 6.5° 旋转的 1000 点往返误差 3.3e-16；
+  显示中心映射=裁切中心 → `CROP OK`
+- 既有 `sim_writehints / sim_writepaint / sim_writeSeeds / sim_writeObjectSync` 全过
+- luaparse Lua 5.1 全部文件 OK
+- 实机（裁切组）由用户测试
+
+## 裁切偏移的真正原因（v0.9.x 实机修好）
+
+- 根因：`_cropOf()` 里用了**裸 `pcall(function() return photo:getDevelopSettings() end)`**。在 Lightroom
+  插件沙箱里这个 pcall 失败（ok=false），`_cropOf` 于是**对每张照片都静默返回 nil** →
+  所有裁切换算被跳过（`geo=no`），写回的还是裁切画面坐标 → 蒙版整体偏移；参考帧同样被写，所以也偏移。
+- 修复：改成 `LrTasks.pcall(...)`。日志确认 `cropOf: L=0.116347 T=0.141414 R=0.950962 B=0.976029
+  A=0 W=5568 H=3712` → `seed geo ... yes`。
+- 顺带改：`writeSeeds` / `_seedFromSource` 的 `ReferencePoint` 改成用 tracker hints 的**质心**
+  （蒙版内部点），不再用 SAM 笔迹第一个 dab（蒙版边缘，LR 的对象识别容易认到旁边枝叶）。
+- 实机验证（1685 组，先用 右键→元数据→从文件中读取元数据 还原初始态）：
+  run 后日志 `AI update: ok in 6.9s | computed 6, pending 0`；
+  修改照片里 1685 与 1686 的红色叠加都贴合整只鸟。
+- 还原初始状态的方法：图库选中整组 → 右键 → 元数据 → 从文件中读取元数据。

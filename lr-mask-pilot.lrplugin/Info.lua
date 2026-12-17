@@ -9,6 +9,8 @@ return {
   LrPluginName = 'MaskHint Pilot',
   LrLibraryMenuItems = {
     { title = '蒙版同步', file = 'OneClick.lua' },
+    { title = '多对象同步（同一蒙版）', file = 'MenuMultiOne.lua' },
+    { title = '多对象同步（多蒙版）', file = 'MenuMultiEach.lua' },
   },
-  VERSION = { major = 0, minor = 6, revision = 0 },
+  VERSION = { major = 0, minor = 9, revision = 0 },
 }
