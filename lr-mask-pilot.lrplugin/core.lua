@@ -236,6 +236,19 @@ function M.exportFrames(catalog, photos)
           end
         end
       end
+      if not emitted then
+        -- LR re-saves brush children as a BrushTable, so Masks can be absent.
+        -- The correction's own reference point is still inside the mask.
+        local hasAgg = false
+        for _, m in ipairs(corr.CorrectionMasks or {}) do
+          if m.What == 'Mask/Aggregate' then hasAgg = true end
+        end
+        local rx, ry = tonumber(corr.CorrectionReferenceX), tonumber(corr.CorrectionReferenceY)
+        if hasAgg and rx and ry then
+          out[#out + 1] = string.format('%.6f %.6f ', rx, ry)
+          emitted = true
+        end
+      end
     end
     local rf = io.open(LrPathUtils.child(frames, 'refpoint.txt'), 'wb')
     if rf then rf:write(table.concat(out, '\n') .. '\n') rf:close() end
